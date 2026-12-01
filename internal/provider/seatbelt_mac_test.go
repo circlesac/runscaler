@@ -212,3 +212,20 @@ sleep 120
 		t.Fatalf("job directory remains: %v", err)
 	}
 }
+
+// /etc/resolv.conf is a symlink out of /private/etc into /private/var/run.
+// Ruby's Resolv reads it when it is required, so fastlane exits before it
+// starts if the job cannot read the link's target.
+func TestSeatbeltReadsResolverConfig(t *testing.T) {
+	if _, err := os.Stat("/etc/resolv.conf"); err != nil {
+		t.Skip("no resolver configuration on this host")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("/usr/bin/sandbox-exec", "-p", SeatbeltProfile(dir, nil), "/bin/cat", "/etc/resolv.conf").CombinedOutput()
+	if err != nil {
+		t.Fatalf("read /etc/resolv.conf in the sandbox: %v: %s", err, out)
+	}
+}
