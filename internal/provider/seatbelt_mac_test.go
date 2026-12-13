@@ -229,3 +229,35 @@ func TestSeatbeltReadsResolverConfig(t *testing.T) {
 		t.Fatalf("read /etc/resolv.conf in the sandbox: %v: %s", err, out)
 	}
 }
+
+// Xcode mounts simulator runtimes as cryptexes under /private/var/run. Without
+// read access simctl reports the bundles as malformed, lists no runtimes, and
+// cannot create a simulator, so iOS simulator jobs fail.
+func TestSeatbeltSeesSimulatorRuntimes(t *testing.T) {
+	host, err := exec.Command("/usr/bin/xcrun", "simctl", "list", "runtimes").Output()
+	if err != nil || !strings.Contains(string(host), "com.apple.CoreSimulator.SimRuntime.iOS-") {
+		t.Skip("no iOS simulator runtime on this host")
+	}
+	developer, err := exec.Command("/usr/bin/xcode-select", "-p").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	developerDir := strings.TrimSpace(string(developer))
+	// Production allowlists the whole Xcode bundle; its frameworks sit
+	// outside Contents/Developer.
+	xcode, _, _ := strings.Cut(developerDir, "/Contents/Developer")
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/usr/bin/sandbox-exec", "-p", SeatbeltProfile(dir, []string{xcode}), "/usr/bin/xcrun", "simctl", "list", "runtimes")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "TMPDIR="+dir+"/", "HOME="+dir, "DEVELOPER_DIR="+developerDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("simctl in the sandbox: %v: %s", err, out)
+	}
+	if !strings.Contains(string(out), "com.apple.CoreSimulator.SimRuntime.iOS-") {
+		t.Fatalf("sandbox lists no iOS runtime:\n%s", out)
+	}
+}

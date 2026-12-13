@@ -104,7 +104,10 @@ func (p *SeatbeltProvider) Validate() error {
 // system directories need explicit read-only allowlisting. No ambient HOME or
 // controller credentials are exposed to the job. /etc/resolv.conf links out of
 // /private/etc to /private/var/run/resolv.conf; only that file of /private/var/run
-// is readable, for resolvers that parse it (Ruby's Resolv, which fastlane loads). userDirs are the job's own
+// is readable, for resolvers that parse it (Ruby's Resolv, which fastlane loads).
+// Xcode installs simulator runtimes as cryptexes mounted under
+// /private/var/run/com.apple.security.cryptexd/mnt; simctl and xcodebuild read
+// their bundles there, so only those mounts are readable. userDirs are the job's own
 // per-user Darwin cache/temp directories (see seatbeltUserDirs); signals are
 // limited to processes inside the same sandbox, so a job can stop its own
 // children but nothing else.
@@ -114,6 +117,7 @@ func SeatbeltProfile(dir string, tools []string, userDirs ...string) string {
 	for _, path := range append([]string{"/System", "/System/Volumes/Preboot", "/private/preboot", "/usr", "/bin", "/sbin", "/Library/Developer", "/Library/Apple", "/Library/Preferences/com.apple.dt.Xcode.plist", "/Library/Preferences/com.apple.security.systemidentities.plist", "/private/var/db", "/private/etc", "/private/var/run/resolv.conf", "/dev"}, tools...) {
 		s += "(allow file-read* (subpath " + q(path) + "))\n"
 	}
+	s += "(allow file-read* (regex #\"^/private/var/run/com\\.apple\\.security\\.cryptexd/mnt/com\\.apple\\.[A-Za-z]+\\.SimulatorRuntime-[^/]+(/|$)\"))\n"
 	for parent := filepath.Dir(dir); parent != "/"; parent = filepath.Dir(parent) {
 		s += "(allow file-read* (literal " + q(parent) + "))\n"
 	}
