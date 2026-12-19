@@ -263,7 +263,10 @@ func (p *SeatbeltProvider) StartInstance(ctx context.Context, name, jit string) 
 	for _, f := range []string{".runner", ".credentials", ".credentials_rsaparams", ".env", ".path"} {
 		_ = os.Remove(filepath.Join(dir, f))
 	}
-	for _, d := range []string{"_work", "tmp", "home"} {
+	// A login home already has Library/Preferences. Without it, the per-user
+	// keychain search list that release jobs set with `security list-keychains`
+	// is silently dropped, and macOS 26 codesign then finds no job identity.
+	for _, d := range []string{"_work", "tmp", "home", "home/Library/Preferences"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0700); err != nil {
 			return "", err
 		}

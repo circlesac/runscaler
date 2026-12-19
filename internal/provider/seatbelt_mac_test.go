@@ -79,7 +79,9 @@ func TestSeatbeltLifecycle(t *testing.T) {
 
 // System tools that resolve the per-user Darwin temp directory must land in the
 // job's private one: /usr/bin/mktemp ignores TMPDIR, and macOS ignores the
-// directory suffix in platform binaries.
+// directory suffix in platform binaries. The shared parent is taken from the
+// job's private directory because /usr/bin/getconf honors the suffix on macOS 26
+// and ignores it on macOS 27.
 func TestSeatbeltDarwinTempTools(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -92,7 +94,7 @@ func TestSeatbeltDarwinTempTools(t *testing.T) {
 		"mktemp -d > mktemp.out 2>&1 || echo FAIL >> mktemp.out\n"+
 		"/usr/bin/mktemp -d > system.out 2>&1 || echo FAIL >> system.out\n"+
 		"getconf DARWIN_USER_TEMP_DIR > getconf.out\n"+
-		"shared=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)\n"+
+		"shared=$(dirname \"$(getconf DARWIN_USER_TEMP_DIR)\")\n"+
 		"mkdir \"$shared/TemporaryDirectory.rs$$\" && rmdir \"$shared/TemporaryDirectory.rs$$\" && "+
 		"mkdir \"$shared/dsymutil-rs$$\" && rmdir \"$shared/dsymutil-rs$$\" && echo ok > swift.out || echo FAIL > swift.out\n"+
 		"mkdir \"$shared/other.rs$$\" 2>/dev/null && rmdir \"$shared/other.rs$$\" && echo WRITABLE > other.out || echo denied > other.out\n"+
@@ -167,6 +169,9 @@ kc="$TMPDIR/test.keychain-db"
 security create-keychain -p "" "$kc" && security unlock-keychain -p "" "$kc"
 security import id.p12 -k "$kc" -P pw -T /usr/bin/codesign >/dev/null
 security set-key-partition-list -S apple-tool:,apple: -s -k "" "$kc" >/dev/null
+# macOS 26 codesign finds an untrusted identity only through the search list,
+# which the job HOME keeps private.
+security list-keychains -d user -s "$kc"
 cp /usr/bin/true target
 codesign --force --keychain "$kc" --sign "Runscaler Seatbelt Test" target > sign.out 2>&1 && echo ok > sign.out
 mkdir src mnt left && echo hi > src/a
