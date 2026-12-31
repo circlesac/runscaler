@@ -241,6 +241,14 @@ func (r *instanceState) markRunnerGone(name, id string) (attempt startAttempt, w
 	return i.attempt, i.worked, true
 }
 
+// busy reports whether name is instance id and still holds a job.
+func (r *instanceState) busy(name, id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	i, ok := r.instances[name]
+	return ok && i.id == id && i.phase == instanceBusy
+}
+
 // tracked reports whether name is still the instance id, in any phase.
 func (r *instanceState) tracked(name, id string) bool {
 	r.mu.Lock()

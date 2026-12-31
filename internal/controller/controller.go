@@ -83,6 +83,7 @@ type ScaleSetController struct {
 	diagnosticProvider string
 	diagnosticSecrets  []string
 	retryConfig        config.RetryConfig
+	completionGrace    time.Duration
 	retryTimer         *time.Timer
 	lastFailureAttempt uint64
 	failureGeneration  uint64
@@ -98,6 +99,17 @@ type ScaleSetController struct {
 type Option func(*ScaleSetController)
 
 const autoWarmPeriod = 5 * time.Minute
+
+// defaultCompletionGrace bounds how long a busy runner's exit waits for its
+// JobCompleted message. An ephemeral runner exits as soon as it finishes the
+// job, and GitHub's completion message routinely arrives a few seconds later.
+const defaultCompletionGrace = 15 * time.Second
+
+// WithCompletionGrace sets how long the exit of a runner that holds a job
+// waits for JobCompleted before it is treated as an unexpected exit.
+func WithCompletionGrace(d time.Duration) Option {
+	return func(s *ScaleSetController) { s.completionGrace = d }
+}
 
 // WithAutoMinRunners prepares one spare during demand and briefly after it ends.
 func WithAutoMinRunners() Option {
@@ -139,16 +151,17 @@ func WithStartFailureNotifier(notify func()) Option {
 func NewScaleSetController(scaleSetID, minRunners, maxRunners int, p provider.InstanceProvider, client ScaleSetClient, logger *slog.Logger, opts ...Option) *ScaleSetController {
 	privateBroker := capacity.NewBroker(maxRunners)
 	s := &ScaleSetController{
-		scaleSetID:     scaleSetID,
-		provider:       p,
-		scalesetClient: client,
-		minRunners:     minRunners,
-		maxRunners:     maxRunners,
-		logger:         logger,
-		instances:      newInstanceState(),
-		capacity:       privateBroker.Register("standalone", minRunners),
-		reconcile:      make(chan struct{}, 1),
-		retryConfig:    config.DefaultRetry(),
+		scaleSetID:      scaleSetID,
+		provider:        p,
+		scalesetClient:  client,
+		minRunners:      minRunners,
+		maxRunners:      maxRunners,
+		logger:          logger,
+		instances:       newInstanceState(),
+		capacity:        privateBroker.Register("standalone", minRunners),
+		reconcile:       make(chan struct{}, 1),
+		retryConfig:     config.DefaultRetry(),
+		completionGrace: defaultCompletionGrace,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -684,7 +697,31 @@ func (s *ScaleSetController) watchInstance(ctx context.Context, watcher provider
 		case <-time.After(5 * time.Second):
 		}
 	}
+	s.awaitCompletion(ctx, name, instanceID)
 	s.handleExit(ctx, name, instanceID)
+}
+
+// awaitCompletion gives the JobCompleted message of a runner that exited while
+// busy a bounded chance to arrive first. The runner usually exits because it
+// finished the job; classifying that as a crash would count an unexpected
+// exit and mark demand stale for a job that succeeded.
+func (s *ScaleSetController) awaitCompletion(ctx context.Context, name, instanceID string) {
+	if s.completionGrace <= 0 || !s.instances.busy(name, instanceID) {
+		return
+	}
+	deadline := time.NewTimer(s.completionGrace)
+	defer deadline.Stop()
+	poll := time.NewTicker(50 * time.Millisecond)
+	defer poll.Stop()
+	for s.instances.busy(name, instanceID) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			return
+		case <-poll.C:
+		}
+	}
 }
 
 // handleRunnerGone removes an instance whose runner process is gone while the

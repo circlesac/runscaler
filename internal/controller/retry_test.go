@@ -72,7 +72,7 @@ func TestOverlappingAttemptSuccessDoesNotClearNewFailureGeneration(t *testing.T)
 
 func TestWorkedRunnerExitDoesNotCountAsStartupFailure(t *testing.T) {
 	p := &watcherProvider{waits: make(map[string]chan struct{})}
-	s := NewScaleSetController(1, 0, 1, p, &mockScaleset{}, slog.Default())
+	s := NewScaleSetController(1, 0, 1, p, &mockScaleset{}, slog.Default(), WithCompletionGrace(time.Millisecond))
 	defer s.Shutdown(context.Background())
 	name, err := s.startInstance(context.Background())
 	if err != nil {
