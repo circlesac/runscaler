@@ -77,7 +77,8 @@ function validURL(value, schemes, rootOnly = false) {
 function serialize(field, raw, lang) {
   if (raw === undefined || raw === null || String(raw).trim() === '') return null;
   const value = copy(raw);
-  if (field.type === 'number') {
+  if (field.type === 'number-or-auto' && value === 'auto') return quoteToml(value, lang);
+  if (field.type === 'number' || field.type === 'number-or-auto') {
     const number = Number(value);
     if (!Number.isSafeInteger(number) || (field.min !== undefined && number < field.min) || (field.max !== undefined && number > field.max)) {
       throw new Error(message(lang, `Invalid number: ${fieldName(field, lang)}`, `數值無效：${fieldName(field, lang)}`, `数値が無効です：${fieldName(field, lang)}`));
@@ -101,7 +102,7 @@ function serialize(field, raw, lang) {
 }
 
 function emitFields(values = {}, fields, lang, group, index = 0, excluded = []) {
-  return fields.filter(field => !excluded.includes(field.key) && field.type !== 'cache').flatMap(field => {
+  return fields.filter(field => !excluded.includes(field.key)).flatMap(field => {
     let encoded;
     try { encoded = serialize(field, values[field.key], lang); }
     catch (error) { throw fieldError(group, field.key, index, error.message); }
@@ -114,50 +115,9 @@ function emitTable(header, values, fields, lang, group, index = 0) {
   return lines.length ? ['', `[${header}]`, ...lines] : [];
 }
 
-function legacyEntries(raw) {
-  return list(raw).map((entry, index) => {
-    const [name, path = '', budget = '', onExceed = '', ...rest] = entry.split('|').map(part => part.trim());
-    return { name, path, budget, onExceed, rest, line: index + 1 };
-  });
-}
-
-function validateLegacyCache(docker, index, lang) {
-  const short = list(docker['cache-volumes']);
-  const long = legacyEntries(docker.cache);
-  const byName = new Map();
-  const shortNames = new Set();
-  const longNames = new Set();
-  const invalid = (key, line) => { throw fieldError('docker', key, index, message(lang, `Invalid legacy cache volume on line ${line}. Use a unique name and clean absolute path.`, `第 ${line} 行的舊版 cache volume 無效；請使用不重複的名稱及乾淨的絕對路徑。`, `${line} 行目の旧形式キャッシュボリュームが無効です。重複しない名前と、正規化された絶対パスを指定してください。`)); };
-  short.forEach((entry, line) => {
-    const colon = entry.indexOf(':');
-    const name = entry.slice(0, colon);
-    const path = entry.slice(colon + 1);
-    if (colon < 0 || !volumeName.test(name) || !cleanPath(path) || shortNames.has(name)) invalid('cache-volumes', line + 1);
-    shortNames.add(name);
-    byName.set(name, { path, key: 'cache-volumes', line: line + 1 });
-  });
-  long.forEach(entry => {
-    if (entry.rest.length || !volumeName.test(entry.name) || !cleanPath(entry.path) || (entry.budget && (!threshold(entry.budget) || threshold(entry.budget).type !== 'bytes')) || (entry.onExceed && !['warn', 'wipe'].includes(entry.onExceed)) || longNames.has(entry.name)) invalid('cache', entry.line);
-    longNames.add(entry.name);
-    byName.set(entry.name, { path: entry.path, key: 'cache', line: entry.line });
-  });
-  const paths = new Map();
-  for (const entry of byName.values()) {
-    if (paths.has(entry.path)) invalid(entry.key, entry.line);
-    paths.set(entry.path, entry.key);
-  }
-  return paths;
-}
-
-function emitLegacyCache(header, raw, lang, index) {
-  return legacyEntries(raw).flatMap(entry => {
-    try {
-      const lines = ['', `[[${header}]]`, `name = ${quoteToml(entry.name, lang)}`, `path = ${quoteToml(entry.path, lang)}`];
-      if (entry.budget) lines.push(`budget = ${quoteToml(entry.budget, lang)}`);
-      if (entry.onExceed) lines.push(`on-exceed = ${quoteToml(entry.onExceed, lang)}`);
-      return lines;
-    } catch (error) { throw fieldError('docker', 'cache', index, error.message); }
-  });
+function fixedMinimum(set) {
+  const value = copy(set['min-runners']);
+  return value === 'auto' ? 0 : Number(value);
 }
 
 function validateSet(scale, global, lang, index) {
@@ -174,9 +134,9 @@ function validateSet(scale, global, lang, index) {
   reject(provider !== 'docker' && provider !== 'tart', 'set', 'provider', index, lang, 'Invalid provider.', '執行環境無效。', 'プロバイダーが無効です。');
   reject(auth !== 'pat' && auth !== 'app', 'set', 'auth', index, lang, 'Invalid authentication.', '驗證方式無效。', '認証方式が無効です。');
   const max = Number(set['max-runners']);
-  const min = copy(set['min-runners']) === '' ? 0 : Number(set['min-runners']);
+  const min = fixedMinimum(set);
   reject(!Number.isSafeInteger(max) || max < 1, 'set', 'max-runners', index, lang, 'Maximum runners must be a positive whole number.', '最多 runner 數量須為正整數。', 'ランナー数の上限には正の整数を指定してください。');
-  reject(!Number.isSafeInteger(min) || min < 0 || min > max, 'set', 'min-runners', index, lang, 'Runner limits must be whole numbers with 0 ≤ minimum ≤ maximum.', 'Runner 數量須為整數，且 0 ≤ 下限 ≤ 上限。', 'ランナー数は整数で指定し、0 ≤ 下限 ≤ 上限にしてください。');
+  reject(!Number.isSafeInteger(min) || min < 0 || min > max, 'set', 'min-runners', index, lang, 'Enter auto or a whole number from 0 to the maximum runner count.', '請輸入 auto，或 0 到 runner 上限之間的整數。', 'auto または 0 からランナー数の上限までの整数を指定してください。');
   reject(!copy(set['runner-image']), 'set', 'runner-image', index, lang, 'Enter a runner image.', '請輸入 runner 映像檔。', 'ランナーイメージを入力してください。');
   if (auth === 'app') {
     let path;
@@ -206,24 +166,23 @@ function validateSet(scale, global, lang, index) {
     reject(copy(docker['workspace-root']) && !cleanPath(copy(docker['workspace-root'])), 'docker', 'workspace-root', index, lang, 'Workspace root must be a clean absolute path other than /.', '工作目錄須為乾淨的絕對路徑，且不可為 /。', 'ワークスペースには / 以外の正規化された絶対パスを指定してください。');
     reject(copy(docker.platform) && !/^[^/]+\/[^/]+(?:\/[^/]+)?$/u.test(copy(docker.platform)), 'docker', 'platform', index, lang, 'Docker platform must be os/arch or os/arch/variant.', 'Docker 平台須為 os/arch 或 os/arch/variant。', 'Docker プラットフォームは os/arch または os/arch/variant で指定してください。');
     reject(copy(docker['shared-volume-name']) && !volumeName.test(copy(docker['shared-volume-name'])), 'docker', 'shared-volume-name', index, lang, 'Invalid shared volume name.', '共用 volume 名稱無效。', '共有ボリューム名が無効です。');
-    reject(copy(docker['shared-volume']) && !cleanPath(copy(docker['shared-volume'])), 'docker', 'shared-volume', index, lang, 'Shared volume must be a clean absolute path other than /.', '共用 volume 須為乾淨的絕對路徑，且不可為 /。', '共有ボリュームには / 以外の正規化された絶対パスを指定してください。');
-    const cachePaths = validateLegacyCache(docker, index, lang);
-    reject(cachePaths.has(copy(docker['shared-volume'])), 'docker', 'shared-volume', index, lang, 'Shared volume conflicts with a legacy cache mount path.', '共用 volume 與舊版快取掛載路徑衝突。', '共有ボリュームが旧形式キャッシュのマウント先と重複しています。');
+    const sharedPath = copy(docker['shared-volume']);
+    reject(sharedPath && !cleanPath(sharedPath), 'docker', 'shared-volume', index, lang, 'Shared volume must be a clean absolute path other than /.', '共用 volume 須為乾淨的絕對路徑，且不可為 /。', '共有ボリュームには / 以外の正規化された絶対パスを指定してください。');
     if (daemonMode === 'dind') {
       const network = copy(docker.network);
       reject(network === 'host' || network.startsWith('container:'), 'docker', 'network', index, lang, 'Private Docker requires a private network namespace.', '私人 Docker daemon 需要獨立的網路命名空間。', '専用 Docker デーモンには独立したネットワーク名前空間が必要です。');
       reject(copy(docker.platform) && !copy(docker.platform).startsWith('linux/'), 'docker', 'platform', index, lang, 'Private Docker requires a Linux platform.', '私人 Docker daemon 需要 Linux 平台。', '専用 Docker デーモンには Linux プラットフォームが必要です。');
-      const mounts = [...cachePaths];
-      if (copy(docker['shared-volume'])) mounts.unshift([copy(docker['shared-volume']), 'shared-volume']);
       const reserved = ['/var/run', '/run', '/var/lib/docker', '/home/runner/_work', '/home/runner/externals'];
-      mounts.forEach(([path, key], mountIndex) => {
-        reject(reserved.some(target => pathsOverlap(path, target)), 'docker', key, index, lang, `Private Docker mount ${path} overlaps a reserved runner or daemon path.`, `${path} 與私人 Docker daemon 或 runner 的保留路徑重疊。`, `マウント先 ${path} がランナーまたは専用 Docker デーモンの予約済みパスと重複しています。`);
-        reject(mounts.slice(0, mountIndex).some(([other]) => pathsOverlap(path, other)), 'docker', key, index, lang, `Private Docker mount ${path} overlaps another shared or cache mount.`, `${path} 與另一個共用或快取掛載路徑重疊。`, `マウント先 ${path} が別の共有またはキャッシュのマウント先と重複しています。`);
-      });
+      reject(sharedPath && reserved.some(target => pathsOverlap(sharedPath, target)), 'docker', 'shared-volume', index, lang, 'Shared volume overlaps a reserved runner or Docker daemon path.', '共用 volume 與 runner 或 Docker daemon 的保留路徑重疊。', '共有ボリュームのマウント先がランナーまたは Docker デーモンの予約済みパスと重複しています。');
     }
-    reject(copy(docker['native-actions-cache']) === 'true' && copy(global['actions-cache']?.enabled) !== 'true', 'docker', 'native-actions-cache', index, lang, 'Enable the global native Actions cache receiver first.', '請先啟用全域內建 Actions 快取接收端。', '先にグローバル設定の内蔵 Actions キャッシュ受信機能を有効にしてください。');
-    reject(copy(docker['actions-cache-url']) && (!validURL(copy(docker['actions-cache-url']), ['http:', 'https:']) || !copy(docker['actions-cache-url']).endsWith('/')), 'docker', 'actions-cache-url', index, lang, 'Actions cache URL must end with / and contain no credentials, query, or fragment.', 'Actions 快取網址須以 / 結尾，且不可包含憑證、查詢參數或片段。', 'Actions キャッシュの URL は末尾を / にし、認証情報・クエリ・フラグメントを含めないでください。');
-    reject(copy(docker['native-actions-cache']) === 'true' && copy(docker['actions-cache-url']) && docker['actions-cache-url'] !== global['actions-cache']?.['advertise-url'], 'docker', 'actions-cache-url', index, lang, 'Native and explicit cache URLs must match.', '內建與明確指定的快取網址必須相同。', '内蔵キャッシュと明示的に指定したキャッシュの URL を一致させてください。');
+    const cache = global['actions-cache'];
+    const receiverEnabled = copy(cache?.enabled) === 'true';
+    const useNative = copy(docker['native-actions-cache']) === 'true';
+    const cacheURL = copy(docker['actions-cache-url']);
+    reject(useNative && !receiverEnabled, 'docker', 'native-actions-cache', index, lang, 'Enable the global native Actions cache receiver first.', '請先啟用全域內建 Actions 快取接收端。', '先にグローバル設定の内蔵 Actions キャッシュ受信機能を有効にしてください。');
+    reject(cacheURL && (!validURL(cacheURL, ['http:', 'https:']) || !cacheURL.endsWith('/')), 'docker', 'actions-cache-url', index, lang, 'Actions cache URL must end with / and contain no credentials, query, or fragment.', 'Actions 快取網址須以 / 結尾，且不可包含憑證、查詢參數或片段。', 'Actions キャッシュの URL は末尾を / にし、認証情報・クエリ・フラグメントを含めないでください。');
+    reject(cacheURL && receiverEnabled && cacheURL === copy(cache['advertise-url']), 'docker', 'actions-cache-url', index, lang, 'For the native receiver, enable native-actions-cache and leave the external URL blank.', '使用內建接收端時，請啟用 native-actions-cache 並將外部網址留白。', '内蔵キャッシュを使う場合は native-actions-cache を有効にし、外部 URL は空欄にしてください。');
+    reject(cacheURL && useNative, 'docker', 'actions-cache-url', index, lang, 'Disable native-actions-cache to use an external receiver.', '使用外部接收端時，請停用 native-actions-cache。', '外部キャッシュを使う場合は native-actions-cache を無効にしてください。');
   }
   if (provider === 'tart') {
     const tart = scale.tart ?? {};
@@ -233,7 +192,6 @@ function validateSet(scale, global, lang, index) {
       reject(rules && copy(tart['net-softnet']) !== 'true', 'tart', key, index, lang, 'Softnet rules require Softnet networking.', 'Softnet 規則需要啟用 Softnet 網路。', 'Softnet のルールには Softnet ネットワークの有効化が必要です。');
       reject(rules && (/^-/u.test(rules) || /[\r\n=]/u.test(rules)), 'tart', key, index, lang, 'Invalid Softnet rule list.', 'Softnet 規則清單無效。', 'Softnet のルール一覧が無効です。');
     }
-    reject(copy(tart['pool-size']) && Number(tart['pool-size']) > max, 'tart', 'pool-size', index, lang, 'Tart warm pool cannot exceed maximum runners.', 'Tart 預熱 VM 數量不可超過最多 runner 數量。', 'Tart のウォームプール数はランナー数の上限以下にしてください。');
     reject(copy(tart.mtu) && ![0, -1].includes(Number(tart.mtu)) && (Number(tart.mtu) < 1280 || Number(tart.mtu) > 1500), 'tart', 'mtu', index, lang, 'Tart MTU must be 0, -1, or 1280–1500.', 'Tart MTU 須為 0、-1 或 1280–1500。', 'Tart の MTU は 0、-1、または 1280～1500 を指定してください。');
     reject(list(tart.dns).some(ip => !validIP(ip)), 'tart', 'dns', index, lang, 'Tart DNS entries must be IP addresses.', 'Tart DNS 項目須為 IP 位址。', 'Tart の DNS には IP アドレスを指定してください。');
     reject(copy(tart['net-bridged']) && (/^-/u.test(copy(tart['net-bridged'])) || /[\s=]/u.test(copy(tart['net-bridged']))), 'tart', 'net-bridged', index, lang, 'Enter a valid host interface name.', '請輸入有效的主機網路介面名稱。', '有効なホストのインターフェース名を入力してください。');
@@ -263,7 +221,7 @@ export function generateFullConfig(state, lang = 'en') {
   reject(!targetFree, 'disk', 'target-free', 0, lang, 'Use a percentage (20%) or size (40GB).', '請輸入百分比（20%）或容量（40GB）。', '割合（20%）または容量（40GB）を入力してください。');
   reject(minFree.type !== targetFree.type, 'disk', 'target-free', 0, lang, 'Both disk thresholds must use percentages or both sizes.', '兩個磁碟門檻須同為百分比或同為容量。', 'ディスクのしきい値は両方とも割合、または両方とも容量で指定してください。');
   reject(minFree.value >= targetFree.value, 'disk', 'target-free', 0, lang, 'Cleanup target must be greater than the start threshold.', '清理目標須大於開始清理的門檻。', 'クリーンアップ後の目標は開始しきい値より大きくしてください。');
-  const minimum = scales.reduce((sum, scale) => sum + Number(scale.set['min-runners'] || 0), 0);
+  const minimum = scales.reduce((sum, scale) => sum + fixedMinimum(scale.set), 0);
   reject(Number(state.global?.concurrent || 0) > 0 && Number(state.global.concurrent) < minimum, 'global', 'concurrent', 0, lang, 'Host-wide concurrency must cover all warm runner minimums.', '主機同時執行上限須涵蓋所有常駐 runner 下限。', 'ホスト全体の同時実行数は、すべての待機ランナー数の下限の合計以上にしてください。');
 
   const globalLines = emitFields(state.global, groups.global, lang, 'global', 0, state.global?.['log-file-disabled'] ? ['log-file'] : []);
@@ -287,10 +245,9 @@ function emitSet(scale, prefix, lang, index) {
     lines.push(`github-app.client-id = ${quoteField(copy(set['client-id']), 'set', 'client-id', index, lang)}`, `github-app.installation-id = ${Number(set['installation-id'])}`);
     lines.push(set['app-key-source'] === 'env' ? `github-app.private-key-env = ${quoteField(copy(set['key-env']), 'set', 'key-env', index, lang)}` : `github-app.private-key-file = ${quoteField(copy(set['key-file']), 'set', 'key-file', index, lang)}`);
   }
-  const nested = [
+  return [
+    ...lines,
     ...emitTable(`${prefix}retry`, scale.retry, groups.retry, lang, 'retry', index),
     ...(set.provider === 'docker' ? emitTable(`${prefix}docker`, scale.docker, groups.docker, lang, 'docker', index) : emitTable(`${prefix}tart`, scale.tart, groups.tart, lang, 'tart', index)),
   ];
-  if (set.provider === 'docker') nested.push(...emitLegacyCache(`${prefix}docker.cache`, scale.docker?.cache, lang, index));
-  return [...lines, ...nested];
 }

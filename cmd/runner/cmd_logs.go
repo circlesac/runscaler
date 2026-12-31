@@ -1,3 +1,5 @@
+//go:build !windows
+
 package main
 
 import (
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"golang.org/x/sys/unix"
 
 	"github.com/ysya/runscaler/internal/layout"
@@ -18,15 +21,17 @@ import (
 
 var logsCmd = &cobra.Command{
 	Use:   "logs",
-	Short: "Show runner's own log file",
-	Long: `Show the log written by runner in every launch mode. Use 'runner service
-logs' instead for service-manager events such as crash loops or OOM kills.`,
+	Short: "Show runner logs",
+	Long: `Show runner's log file. When the selected systemd service disables file
+logging with log-file = "", show its journal. Use 'runner service logs' to
+inspect service-manager events such as crash loops or OOM kills.`,
 	RunE: runLogs,
 }
 
 func init() {
 	logsCmd.Flags().BoolP("follow", "f", false, "Follow log output and reopen after rotation")
 	logsCmd.Flags().IntP("lines", "n", 100, "Number of lines to show")
+	addInstallationFlags(logsCmd)
 	cmd.AddCommand(logsCmd)
 }
 
@@ -42,21 +47,28 @@ func runLogs(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	decision := resolveLogFile(cfg, id)
+	var journalTarget *installationTarget
 	if !decision.Enabled {
 		if decision.Warning != "" {
 			return errors.New(decision.Warning)
 		}
-		return fmt.Errorf("runner file logging is disabled by log-file = \"\"")
-	}
-	path, fellBack := logFileToRead(decision, pathMissing)
-	if fellBack {
-		fmt.Fprintf(cmd.ErrOrStderr(), "%s does not exist; showing %s, where runner writes when it cannot open the configured log\n", decision.Path, path)
+		journalTarget = targetInContext(cmd)
+		if id.GOOS != "linux" || journalTarget == nil || !sameFilePath(viper.ConfigFileUsed(), journalTarget.ConfigPath) {
+			return errors.New(`runner file logging is disabled by log-file = ""`)
+		}
 	}
 	lines, _ := cmd.Flags().GetInt("lines")
 	if lines < 0 {
 		return fmt.Errorf("lines must be >= 0")
 	}
 	follow, _ := cmd.Flags().GetBool("follow")
+	if journalTarget != nil {
+		return (&systemdManager{}).logs(journalTarget.Scope, follow, lines)
+	}
+	path, fellBack := logFileToRead(decision, pathMissing)
+	if fellBack {
+		fmt.Fprintf(cmd.ErrOrStderr(), "%s does not exist; showing %s, where runner writes when it cannot open the configured log\n", decision.Path, path)
+	}
 	if err := tailFile(cmd, path, lines, follow); err != nil {
 		return explainLogReadError(err, path, id)
 	}

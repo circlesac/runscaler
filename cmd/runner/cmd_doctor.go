@@ -70,9 +70,6 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	for _, w := range cfg.Warnings {
 		fmt.Printf("  ⚠ config: %s\n", w)
 	}
-	for _, d := range cfg.Deprecations {
-		fmt.Printf("  ⚠ config: %s\n", d)
-	}
 	if fix && len(cfg.Warnings) > 0 {
 		return fmt.Errorf("refusing destructive cleanup with config warnings; run 'runner validate' and fix them first")
 	}
@@ -304,10 +301,7 @@ func configuredScaleSet(scaleSets []config.ScaleSetConfig, registrationURL, name
 // checkDocker checks for Docker daemon reachability, orphaned containers, and
 // the shared volumes configured on socket.
 func checkDocker(ctx context.Context, socket string, sharedVolumes []string, mode resourceCheck) (int, error) {
-	dockerClient, err := dockerclient.New(
-		dockerclient.FromEnv,
-		dockerclient.WithHost("unix://"+socket),
-	)
+	dockerClient, err := newDockerClient(socket)
 	if err != nil {
 		fmt.Println("  - Docker: not available (skipping)")
 		return 0, nil

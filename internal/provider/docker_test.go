@@ -178,7 +178,7 @@ func newTestDockerProvider(sharedVolume string, dind bool) (*DockerProvider, *mo
 }
 
 // newConfigDockerProvider builds a provider through NewDockerProvider so the
-// constructor path (volume-name default, cache-volume parsing) is exercised.
+// constructor path (including the shared volume name default) is exercised.
 // DinD is disabled to keep tests hermetic (no host socket stat).
 func newConfigDockerProvider(dc config.DockerConfig) (*DockerProvider, *mockDocker) {
 	md := &mockDocker{imagePresent: true}
@@ -245,6 +245,7 @@ func assertFixOwnCmd(t *testing.T, cmd []string, targets ...string) {
 }
 
 func TestDockerProvider_StartInstance_PullsMissingImage(t *testing.T) {
+	isolatedDockerConfig(t)
 	b, md := newTestDockerProvider("", false)
 	md.imagePresent = false
 	if _, err := b.StartInstance(context.Background(), "runner-missing-image", "jit"); err != nil {
@@ -259,6 +260,7 @@ func TestDockerProvider_StartInstance_PullsMissingImage(t *testing.T) {
 }
 
 func TestDockerProvider_StartInstance_ReturnsPullFailure(t *testing.T) {
+	isolatedDockerConfig(t)
 	b, md := newTestDockerProvider("", false)
 	md.imagePresent = false
 	md.imagePullErr = errors.New("registry unavailable")
@@ -271,6 +273,7 @@ func TestDockerProvider_StartInstance_ReturnsPullFailure(t *testing.T) {
 }
 
 func TestDockerProvider_StartInstance_PullsMissingConfiguredPlatform(t *testing.T) {
+	isolatedDockerConfig(t)
 	p, md := newTestDockerProvider("", false)
 	p.platform = &ocispec.Platform{OS: "linux", Architecture: "arm64"}
 	md.imagePlatformMissing = true
@@ -283,6 +286,7 @@ func TestDockerProvider_StartInstance_PullsMissingConfiguredPlatform(t *testing.
 }
 
 func TestDockerProvider_StartInstance_ReturnsPullStreamError(t *testing.T) {
+	isolatedDockerConfig(t)
 	p, md := newTestDockerProvider("", false)
 	md.imagePresent = false
 	streamErr := errors.New("registry denied")
@@ -417,103 +421,6 @@ func TestDockerProvider_StartInstance_MultipleShareVolume(t *testing.T) {
 		if m.Type != mount.TypeVolume {
 			t.Errorf("runner %d: mount type = %v, want %v", i, m.Type, mount.TypeVolume)
 		}
-	}
-}
-
-func TestDockerProvider_StartInstance_WithCacheVolumes(t *testing.T) {
-	b, md := newConfigDockerProvider(config.DockerConfig{
-		SharedVolume: "/shared",
-		CacheVolumes: []string{
-			"gradle-cache:/home/runner/.gradle",
-			"pnpm-store:/home/runner/.local/share/pnpm/store",
-		},
-	})
-
-	if _, err := b.StartInstance(context.Background(), "runner-1", "jit"); err != nil {
-		t.Fatalf("StartInstance() error: %v", err)
-	}
-	call := md.createCalls[0]
-
-	// Shared volume mount uses the default volume name.
-	shared := findMountByTarget(call.hostConfig.Mounts, "/shared")
-	if shared == nil {
-		t.Fatal("shared volume mount not found")
-	}
-	if shared.Type != mount.TypeVolume || shared.Source != "runner-shared" {
-		t.Errorf("shared mount = %+v, want named volume runner-shared", shared)
-	}
-
-	// Each cache volume is mounted as a named volume at its path.
-	wantCaches := map[string]string{
-		"/home/runner/.gradle":                 "gradle-cache",
-		"/home/runner/.local/share/pnpm/store": "pnpm-store",
-	}
-	for target, source := range wantCaches {
-		m := findMountByTarget(call.hostConfig.Mounts, target)
-		if m == nil {
-			t.Fatalf("cache volume mount %s not found", target)
-		}
-		if m.Type != mount.TypeVolume || m.Source != source {
-			t.Errorf("cache mount %s = %+v, want named volume %s", target, m, source)
-		}
-	}
-	// No DinD → shared + 2 cache mounts and nothing else.
-	if len(call.hostConfig.Mounts) != 3 {
-		t.Errorf("mounts = %d, want 3", len(call.hostConfig.Mounts))
-	}
-
-	// The fix_own prelude must cover every volume mount target.
-	assertFixOwnCmd(t, call.config.Cmd,
-		"/shared", "/home/runner/.gradle", "/home/runner/.local/share/pnpm/store")
-}
-
-func TestDockerProvider_StartInstance_CacheVolumesWithoutSharedVolume(t *testing.T) {
-	b, md := newConfigDockerProvider(config.DockerConfig{
-		CacheVolumes: []string{"go-build-cache:/home/runner/.cache/go-build"},
-	})
-
-	if _, err := b.StartInstance(context.Background(), "runner-1", "jit"); err != nil {
-		t.Fatalf("StartInstance() error: %v", err)
-	}
-	call := md.createCalls[0]
-
-	m := findMountByTarget(call.hostConfig.Mounts, "/home/runner/.cache/go-build")
-	if m == nil {
-		t.Fatal("cache volume mount not found")
-	}
-	if m.Type != mount.TypeVolume || m.Source != "go-build-cache" {
-		t.Errorf("cache mount = %+v, want named volume go-build-cache", m)
-	}
-
-	// The prelude covers the cache path even without a shared volume.
-	assertFixOwnCmd(t, call.config.Cmd, "/home/runner/.cache/go-build")
-
-	// SHARED_DIR stays unset without a shared volume.
-	for _, env := range call.config.Env {
-		if strings.HasPrefix(env, "SHARED_DIR=") {
-			t.Errorf("env should not contain SHARED_DIR, got: %v", call.config.Env)
-		}
-	}
-}
-
-func TestNewDockerProvider_InvalidCacheVolumesMountsNone(t *testing.T) {
-	// Validate() rejects such a config before startup; if a provider is built
-	// anyway, the bad list must yield no cache mounts rather than a partial set.
-	b, md := newConfigDockerProvider(config.DockerConfig{
-		CacheVolumes: []string{"gradle-cache:/home/runner/.gradle", "not-an-entry"},
-	})
-
-	if _, err := b.StartInstance(context.Background(), "runner-1", "jit"); err != nil {
-		t.Fatalf("StartInstance() error: %v", err)
-	}
-	call := md.createCalls[0]
-
-	if len(call.hostConfig.Mounts) != 0 {
-		t.Errorf("mounts = %+v, want none for an invalid cache-volumes list", call.hostConfig.Mounts)
-	}
-	// No volume mounts → the bare cmd, no shell wrapper.
-	if len(call.config.Cmd) != 1 || call.config.Cmd[0] != "/home/runner/run.sh" {
-		t.Errorf("cmd = %v, want [/home/runner/run.sh]", call.config.Cmd)
 	}
 }
 
@@ -719,4 +626,30 @@ func TestDockerProvider_StartInstance_WithoutResourceLimits(t *testing.T) {
 
 func (m *mockDocker) ContainerInspect(_ context.Context, _ string, _ dockerclient.ContainerInspectOptions) (dockerclient.ContainerInspectResult, error) {
 	return dockerclient.ContainerInspectResult{Container: container.InspectResponse{State: &container.State{Running: true}, Config: &container.Config{}}}, nil
+}
+
+func TestBuildContainerEnvAddsConfiguredVariables(t *testing.T) {
+	configured := []string{"HTTPS_PROXY=http://proxy:3128"}
+	p, _ := newTestDockerProvider("", true)
+	p.env = configured
+
+	got := p.buildContainerEnv("jit")
+	want := []string{"HTTPS_PROXY=http://proxy:3128", "ACTIONS_RUNNER_INPUT_JITCONFIG=jit"}
+	if !slices.Equal(got, want) {
+		t.Errorf("env = %q, want %q", got, want)
+	}
+	if len(p.env) != 1 {
+		t.Errorf("configured env changed to %q", p.env)
+	}
+}
+
+func TestDockerProvider_StartInstance_PassesConfiguredEnv(t *testing.T) {
+	p, md := newConfigDockerProvider(config.DockerConfig{Env: []string{"HTTPS_PROXY=http://proxy:3128"}})
+	if _, err := p.StartInstance(context.Background(), "runner", "jit"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"HTTPS_PROXY=http://proxy:3128", "ACTIONS_RUNNER_INPUT_JITCONFIG=jit"}
+	if got := md.createCalls[0].config.Env; !slices.Equal(got, want) {
+		t.Errorf("container env = %q, want %q", got, want)
+	}
 }

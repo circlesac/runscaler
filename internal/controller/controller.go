@@ -25,8 +25,7 @@ type ScaleSetClient interface {
 	RemoveRunner(ctx context.Context, runnerID int64) error
 }
 
-// DiskChecker is the pre-job-start disk-pressure check startInstanceWithLease
-// consults
+// DiskChecker is the pre-job-start disk-pressure check provision consults
 // before generating a JIT config for a new runner. internal/diskguard.Guard
 // satisfies it: NeedsReclaim is a cheap per-filesystem statfs (no volume
 // walking, no Measure), Sweep does the actual reclaim work when needed.
@@ -48,6 +47,9 @@ type ScaleSetController struct {
 	logger          *slog.Logger
 	desiredMu       sync.Mutex
 	desiredRunners  int
+	autoMinRunners  bool
+	warmUntil       time.Time
+	warmTimer       *time.Timer
 	desiredRevision uint64
 	// pendingCompletions blocks scale-up between JobCompleted and the desired
 	// count callback that follows it in the same listener message. Without the
@@ -69,6 +71,8 @@ type ScaleSetController struct {
 	cancelWork         context.CancelFunc
 	workerWG           sync.WaitGroup
 	cleanupWG          sync.WaitGroup
+	startWG            sync.WaitGroup // the one start in flight; see reconcileOne
+	startInFlight      atomic.Bool
 	observerWG         sync.WaitGroup
 	stopOnce           sync.Once
 	draining           atomic.Bool
@@ -93,8 +97,15 @@ type ScaleSetController struct {
 // Option configures optional ScaleSetController behavior at construction time.
 type Option func(*ScaleSetController)
 
+const autoWarmPeriod = 5 * time.Minute
+
+// WithAutoMinRunners prepares one spare during demand and briefly after it ends.
+func WithAutoMinRunners() Option {
+	return func(s *ScaleSetController) { s.autoMinRunners = true }
+}
+
 // WithDiskChecker wires a pre-job-start disk-pressure check into the
-// ScaleSetController: startInstanceWithLease consults it before starting a
+// ScaleSetController: provision consults it before starting a
 // new runner and reclaims first if free space is low. Omitting this option
 // (the default) leaves diskChecker nil, so the check is skipped entirely.
 func WithDiskChecker(c DiskChecker) Option {
@@ -153,13 +164,25 @@ func NewScaleSetController(scaleSetID, minRunners, maxRunners int, p provider.In
 // Completed runners are removed directly; fresh lower demand also converges
 // surplus idle runners without preempting busy jobs.
 func (s *ScaleSetController) HandleDesiredRunnerCount(ctx context.Context, count int) (int, error) {
+	s.desiredMu.Lock()
 	if s.draining.Load() {
+		s.desiredMu.Unlock()
 		return s.instances.count(), nil
 	}
 	if err := ctx.Err(); err != nil {
+		s.desiredMu.Unlock()
 		return s.instances.count(), err
 	}
-	s.desiredMu.Lock()
+	// Only the transition to zero starts the window. An idle listener can
+	// replay the same statistics on every poll.
+	if s.autoMinRunners && count == 0 && s.desiredRunners > 0 {
+		s.warmUntil = time.Now().Add(autoWarmPeriod)
+		if s.warmTimer == nil {
+			s.warmTimer = time.AfterFunc(autoWarmPeriod, s.signalReconcile)
+		} else {
+			s.warmTimer.Reset(autoWarmPeriod)
+		}
+	}
 	s.desiredRunners = count
 	s.desiredRevision++
 	s.pendingCompletions = 0
@@ -169,7 +192,7 @@ func (s *ScaleSetController) HandleDesiredRunnerCount(ctx context.Context, count
 	// MessageHandler records this value as desired-runners. Reconciliation is
 	// asynchronous, so report the bounded target rather than a timing-dependent
 	// snapshot of instances that happen to be ready at callback return.
-	return s.targetRunnerCount(), nil
+	return s.DesiredRunnerCount(), nil
 }
 
 // HandleJobStarted marks a runner as busy when a job is assigned.
@@ -208,7 +231,7 @@ func (s *ScaleSetController) HandleJobCompleted(ctx context.Context, jobInfo *sc
 	s.desiredMu.Unlock()
 	if !ready {
 		// The provider has started the runner but has not returned its instance
-		// ID yet. startInstanceWithLease observes the removing phase and
+		// ID yet. provision observes the removing phase and
 		// completes cleanup.
 		return nil
 	}
@@ -237,6 +260,13 @@ func (s *ScaleSetController) reconcileLoop() {
 // reconcileOne claims at most one cleanup or starts at most one runner.
 // Returning true asks the loop to immediately re-evaluate work; false means it
 // should sleep until signalled.
+//
+// Provider and GitHub I/O never runs on the reconciler. A start can wait in
+// the provider for host capacity that only a removal returns, and only the
+// reconciler claims removals, so a reconciler that waited for a start could
+// wait for itself. Starts stay one at a time per scale set: providers have
+// never been asked to start two instances at once, and the start-failure
+// backoff counts consecutive failures.
 func (s *ScaleSetController) reconcileOne() bool {
 	if s.draining.Load() || s.workCtx.Err() != nil {
 		return false
@@ -266,6 +296,9 @@ func (s *ScaleSetController) reconcileOne() bool {
 		s.clearSatisfiedRetry(target)
 		return false
 	}
+	if s.startInFlight.Load() {
+		return false // it signals the reconciler when it ends
+	}
 	if !s.retryAllowed() {
 		return false
 	}
@@ -286,30 +319,44 @@ func (s *ScaleSetController) reconcileOne() bool {
 		lease.Release()
 		return false
 	}
-	if _, err := s.startInstanceWithLease(s.workCtx, lease); err != nil {
-		if s.workCtx.Err() == nil && !s.draining.Load() {
+	// Reserve before returning, so the next pass counts this runner.
+	start, err := s.reserveStart(lease)
+	if err != nil {
+		s.logger.Error("Failed to start runner, will retry", slog.Any("error", err))
+		return false
+	}
+	s.startInFlight.Store(true)
+	s.startWG.Add(1)
+	go func() {
+		defer s.startWG.Done()
+		_, err := s.provision(s.workCtx, start)
+		if err != nil && s.workCtx.Err() == nil && !s.draining.Load() {
 			s.logger.Error("Failed to start runner, will retry",
 				slog.Any("error", err),
 			)
 		}
-		return false
-	}
+		s.startInFlight.Store(false)
+		s.signalReconcile()
+	}()
 	return true
 }
 
-func (s *ScaleSetController) targetRunnerCount() int {
-	s.desiredMu.Lock()
-	desired := s.desiredRunners
-	s.desiredMu.Unlock()
-	return min(s.maxRunners, s.minRunners+desired)
+// DesiredRunnerCount reports the live target, including idle-window expiry
+// between listener messages.
+func (s *ScaleSetController) DesiredRunnerCount() int {
+	target, _ := s.scaleTarget()
+	return target
 }
 
 func (s *ScaleSetController) scaleTarget() (target int, canScale bool) {
 	s.desiredMu.Lock()
-	desired := s.desiredRunners
-	canScale = s.pendingCompletions == 0 && !s.demandStale
-	s.desiredMu.Unlock()
-	return min(s.maxRunners, s.minRunners+desired), canScale
+	defer s.desiredMu.Unlock()
+	desired := min(s.desiredRunners, s.maxRunners)
+	idle := s.minRunners
+	if s.autoMinRunners && (desired > 0 || time.Now().Before(s.warmUntil)) {
+		idle = 1
+	}
+	return desired + min(idle, s.maxRunners-desired), s.pendingCompletions == 0 && !s.demandStale
 }
 
 func (s *ScaleSetController) removeClaimedInstance(ctx context.Context, name, instanceID string) {
@@ -322,6 +369,7 @@ func (s *ScaleSetController) removeClaimedInstance(ctx context.Context, name, in
 		return
 	}
 	if err == nil {
+		s.instances.beginDestroy(name, instanceID)
 		err = s.provider.RemoveInstance(removeCtx, instanceID)
 	}
 	cancel()
@@ -420,15 +468,33 @@ func (s *ScaleSetController) acquireCapacity() (*capacity.Lease, error) {
 	return s.capacity.Acquire(ctx)
 }
 
-func (s *ScaleSetController) startInstanceWithLease(ctx context.Context, lease *capacity.Lease) (string, error) {
-	started := time.Now()
-	name := provider.NewRunnerName()
-	if !s.instances.reserve(name, lease) {
+// pendingStart is a runner whose name and lease are reserved in the instance
+// state and whose provisioning has not begun.
+type pendingStart struct {
+	name    string
+	lease   *capacity.Lease
+	started time.Time
+	attempt startAttempt
+}
+
+// reserveStart names a new runner and records it as provisioning, so it
+// counts toward the scale target and holds its lease before any I/O begins.
+// It takes over the lease and releases it on failure.
+func (s *ScaleSetController) reserveStart(lease *capacity.Lease) (pendingStart, error) {
+	start := pendingStart{name: provider.NewRunnerName(), lease: lease, started: time.Now()}
+	if !s.instances.reserve(start.name, lease) {
 		lease.Release()
-		return "", fmt.Errorf("runner name collision: %s", name)
+		return pendingStart{}, fmt.Errorf("runner name collision: %s", start.name)
 	}
-	attempt := s.recordStartAttempt(started)
-	s.instances.setAttempt(name, attempt)
+	start.attempt = s.recordStartAttempt(start.started)
+	s.instances.setAttempt(start.name, start.attempt)
+	return start, nil
+}
+
+// provision registers the reserved runner with GitHub and starts its
+// instance. It may block for as long as the provider takes.
+func (s *ScaleSetController) provision(ctx context.Context, start pendingStart) (string, error) {
+	name, lease, started, attempt := start.name, start.lease, start.started, start.attempt
 	jitRunnerID := 0
 	requestedJIT := false
 	fail := func(reason string, err error) (string, error) {
@@ -522,23 +588,16 @@ func (s *ScaleSetController) startInstanceWithLease(ctx context.Context, lease *
 	}
 	if s.draining.Load() {
 		cancelReady()
+		// The drain removes this runner. Drain and Shutdown wait for this
+		// start before they look at the runners, then remove each one in one
+		// place: Drain asks GitHub first and keeps a runner that holds a job.
+		// A cleanup run from here would be a second one beside any removal
+		// that claimed the runner after it was published as idle above. Once
+		// that removal had restored the runner to busy, this one would see
+		// nothing left to ask GitHub and destroy the instance.
 		if !removeNow {
 			_, _, _ = s.instances.markDone(name, reasonDrain, "")
 		}
-		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		keep, err := s.deregister(cleanCtx, name, instanceID)
-		if keep {
-			cancel()
-			return name, nil // Drain waits for its job like any busy runner
-		}
-		if err == nil {
-			err = s.provider.RemoveInstance(cleanCtx, instanceID)
-		}
-		cancel()
-		if err != nil {
-			return "", fmt.Errorf("remove runner started during shutdown: %w", err)
-		}
-		s.finishRemoval(name, instanceID)
 		return name, nil
 	}
 	if watcher, ok := s.provider.(provider.InstanceWatcher); ok {
@@ -553,7 +612,7 @@ func (s *ScaleSetController) startInstanceWithLease(ctx context.Context, lease *
 }
 
 // preJobReclaimTimeout bounds the synchronous reclaim that
-// startInstanceWithLease performs when free space is low. This is how long a
+// provision performs when free space is low. This is how long a
 // job start may be delayed, so it is chosen against both edges rather than
 // picked for roundness:
 //
@@ -602,11 +661,21 @@ func (s *ScaleSetController) reclaimBeforeStartWith(ctx context.Context, timeout
 func (s *ScaleSetController) watchInstance(ctx context.Context, watcher provider.InstanceWatcher, name, instanceID string) {
 	for {
 		err := watcher.WaitInstance(ctx, instanceID)
-		if ctx.Err() != nil || !s.instances.contains(name, instanceID) {
+		if ctx.Err() != nil || !s.instances.tracked(name, instanceID) {
 			return
 		}
+		if errors.Is(err, provider.ErrRunnerGone) {
+			// The instance still runs, so it stays watched: GitHub may say
+			// its runner holds a job, and it is asked again on the next report.
+			s.handleRunnerGone(name, instanceID)
+			continue
+		}
 		if err == nil {
+			// handleExit ignores a stop that the instance's own removal caused.
 			break
+		}
+		if !s.instances.contains(name, instanceID) {
+			return
 		}
 		s.logger.Warn("Runner monitor failed; retrying", slog.String("name", name), slog.Any("error", err))
 		select {
@@ -616,6 +685,22 @@ func (s *ScaleSetController) watchInstance(ctx context.Context, watcher provider
 		}
 	}
 	s.handleExit(ctx, name, instanceID)
+}
+
+// handleRunnerGone removes an instance whose runner process is gone while the
+// instance itself still runs. The check can be wrong and a job can outlive
+// the process that took it, so the runner is removed as one that looks idle:
+// GitHub is asked first, and a runner it says holds a job stays.
+func (s *ScaleSetController) handleRunnerGone(name, instanceID string) {
+	attempt, worked, marked := s.instances.markRunnerGone(name, instanceID)
+	if !marked {
+		return // already being removed
+	}
+	if !worked {
+		s.recordStartFailureFor(s.workCtx, "runner_exited_before_ready", attempt)
+	}
+	s.logger.Warn("Runner process is gone while its instance still runs; asking GitHub before removing it", slog.String("name", name))
+	s.signalReconcile()
 }
 
 func (s *ScaleSetController) handleExit(ctx context.Context, name, instanceID string) {
@@ -759,15 +844,27 @@ func (s *ScaleSetController) Shutdown(ctx context.Context) {
 }
 
 func (s *ScaleSetController) stopWork() {
-	s.stopOnce.Do(func() { s.cancelWork(); s.runtimeMu.Lock(); s.clearRetryLocked(); s.runtimeMu.Unlock() })
+	s.stopOnce.Do(func() {
+		s.cancelWork()
+		s.desiredMu.Lock()
+		if s.warmTimer != nil {
+			s.warmTimer.Stop()
+		}
+		s.desiredMu.Unlock()
+		s.runtimeMu.Lock()
+		s.clearRetryLocked()
+		s.runtimeMu.Unlock()
+	})
 }
 
 func (s *ScaleSetController) waitWorker(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		s.workerWG.Wait()
-		// Once the worker has stopped, no new cleanup goroutines can be added.
+		// Once the worker has stopped, no new cleanup or start goroutines can
+		// be added. A start adds observers, so it is waited for before them.
 		s.cleanupWG.Wait()
+		s.startWG.Wait()
 		s.observerWG.Wait()
 		close(done)
 	}()
@@ -824,7 +921,7 @@ func jobRefFrom(m *scaleset.JobMessageBase) jobRef {
 
 // HasRunner reports whether the controller tracks a runner of this name in
 // any phase, including pending registration-only cleanup. Both state stores
-// are read under their locks. startInstanceWithLease reserves a name before
+// are read under their locks. reserveStart reserves a name before
 // it asks GitHub for the JIT registration, so each new registration is local
 // before it exists on GitHub.
 func (s *ScaleSetController) HasRunner(name string) bool {
