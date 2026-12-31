@@ -144,7 +144,8 @@ test('all runtime config fields are represented in the builder schema', () => {
   const auth = readFileSync(new URL('../internal/config/auth.go', import.meta.url), 'utf8');
   for (const [source, struct, group, excluded] of [
     [config, 'Config', 'global', ['-', ',squash', 'disk', 'diagnostics', 'actions-cache', 'scaleset']],
-    [config, 'ScaleSetConfig', 'set', ['token', 'github-app', 'retry', 'docker', 'tart']],
+    // apple-container and seatbelt are Circles fork providers the builder does not offer.
+    [config, 'ScaleSetConfig', 'set', ['token', 'github-app', 'retry', 'docker', 'tart', 'apple-container', 'seatbelt']],
     [config, 'DockerConfig', 'docker', []],
     [config, 'TartConfig', 'tart', []],
     [config, 'DiskConfig', 'disk', []],

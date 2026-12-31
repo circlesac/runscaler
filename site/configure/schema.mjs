@@ -9,6 +9,7 @@ export const globalFields = [
   field('health-address', 'text', 'Health check address', '健康檢查位址', 'ヘルスチェックのアドレス', { value: '127.0.0.1' }),
   field('dry-run', 'bool', 'Dry run', '模擬執行', 'ドライラン'),
   field('log-file', 'text', 'Log file (empty string disables)', '紀錄檔路徑（空字串停用）', 'ログファイル（空文字列で無効）'),
+  field('lock-file', 'text', 'Listener lock file (optional absolute path)', '監聽鎖定檔路徑（選填，絕對路徑）', 'リスナーのロックファイル（任意、絶対パス）'),
   field('concurrent', 'number', 'Host-wide concurrent limit (0 = automatic)', '主機同時執行上限（0 為自動）', 'ホスト全体の同時実行数（0 で自動）', { min: 0 }),
   field('drain-timeout', 'duration', 'Shutdown drain timeout', '停止服務時等待工作完成的時間', '終了時にジョブの完了を待つ時間', { placeholder: '2h' }),
 ];
@@ -50,6 +51,7 @@ export const dockerFields = [
   field('memory', 'number', 'Runner memory limit (MB; 0 = unlimited)', 'Runner 記憶體上限（MB；0 為無上限）', 'ランナーのメモリ上限（MB、0 で無制限）', { min: 0 }),
   field('cpu', 'number', 'Runner CPU cores (0 = unlimited)', 'Runner CPU 核心數（0 為無上限）', 'ランナーの CPU コア数（0 で無制限）', { min: 0 }),
   field('pids-limit', 'number', 'Runner PID limit (0 = unlimited)', 'Runner PID 上限（0 為無上限）', 'ランナーの PID 上限（0 で無制限）', { min: 0 }),
+  field('isolation', 'text', 'Isolation (hyperv for Windows x64 preview)', '隔離模式（Windows x64 預覽使用 hyperv）', '分離モード（Windows x64 プレビューでは hyperv）', { placeholder: 'hyperv' }),
   field('platform', 'text', 'Docker platform', 'Docker 平台', 'Docker プラットフォーム', { placeholder: 'linux/amd64' }),
   field('network', 'text', 'Existing Docker network', '既有 Docker 網路', '既存の Docker ネットワーク'),
   field('env', 'lines', 'Runner environment variables (one NAME=value per line)', 'Runner 環境變數（每行一個 NAME=value）', 'ランナーの環境変数（1 行に 1 つの NAME=value）', {
