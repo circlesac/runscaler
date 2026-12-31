@@ -81,12 +81,11 @@ func (s *tartStore) Path() string {
 // Enabled reports whether the operator left Tart cache cleanup on.
 func (s *tartStore) Enabled() bool { return s.cfg.Enabled }
 
-// Measure runs `du -sb` on the cache subdirectory directly on the host via
-// the injected CommandRunner. Tart's cache lives on the local filesystem,
-// not in a Docker volume, so — unlike the shared-volume/cache-volume
-// stores' Measure in volume.go — there is no container to run it inside.
+// Measure runs `du -sk` on the cache subdirectory directly on the host via
+// the injected CommandRunner. The host is macOS, whose du has no GNU `-b`;
+// `-k` reports the disk space the cache occupies in 1024-byte blocks.
 func (s *tartStore) Measure(ctx context.Context) (uint64, error) {
-	out, err := s.runner.Run(ctx, "du", "-sb", filepath.Join(s.Path(), "cache"))
+	out, err := s.runner.Run(ctx, "du", "-sk", filepath.Join(s.Path(), "cache"))
 	if err != nil {
 		return 0, fmt.Errorf("measure tart cache: %w", err)
 	}
@@ -95,7 +94,7 @@ func (s *tartStore) Measure(ctx context.Context) (uint64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("parse tart cache du output: %w", err)
 	}
-	return sizes[0], nil
+	return sizes[0] * 1024, nil
 }
 
 // Reclaim trims the Tart cache by age and/or budget at Tier2 through
@@ -129,15 +128,6 @@ func (s *tartStore) Reclaim(ctx context.Context, tier Tier) (uint64, error) {
 		return 0, nil
 	}
 }
-
-// Budget reports no cap for the disk guard's independent budget-enforcement
-// pass. cfg.BudgetGB is a real cap, but it already drives Tier2's
-// disk-pressure-gated trim above via `tart prune --space-budget` — tart's
-// own LRU eviction, not the guard's. Surfacing it here too would let the
-// guard's unconditional Tier4 wipe fire on the same number, which would
-// also break the explicit "never wholesale-wipe Tart's cache" decision in
-// the Tier4 case above.
-func (s *tartStore) Budget() (uint64, string) { return 0, "" }
 
 // pruneTartCache runs `tart prune --entries caches` through runner against
 // home, trimming OCI/IPSW caches. Local VMs are never touched. Two criteria

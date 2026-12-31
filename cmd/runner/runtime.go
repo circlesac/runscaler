@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"log/slog"
 	"time"
 
@@ -36,7 +35,6 @@ type scaleSetRuntime struct {
 	tart           *tartRuntime
 	appleContainer bool
 	seatbelt       bool
-	windowsUTM     bool
 }
 
 type dockerRuntime struct {
@@ -66,8 +64,6 @@ func newScaleSetRuntimes(scaleSets []config.ScaleSetConfig, b runtimeBackends) [
 			rt.appleContainer = true
 		} else if ss.Provider == "seatbelt" {
 			rt.seatbelt = true
-		} else if ss.Provider == "windows-utm" {
-			rt.windowsUTM = true
 		} else {
 			rt.docker = &dockerRuntime{client: b.dockerClients[ss.Docker.Socket], pulls: b.dockerPulls}
 		}
@@ -88,22 +84,15 @@ type managerDeps struct {
 
 // newProvider builds this scale set's instance provider from the part
 // newScaleSetRuntimes gave it. It is the one place a provider is constructed.
-// For Tart it also starts the warm pool, so call it once, when the controller
-// is about to run.
-func (rt *scaleSetRuntime) newProvider(ctx context.Context, deps managerDeps) provider.InstanceProvider {
+func (rt *scaleSetRuntime) newProvider(deps managerDeps) provider.InstanceProvider {
 	if rt.tart != nil {
-		tb := provider.NewTartProviderWithCoordinator(rt.config, rt.logger, rt.tart.host, rt.tart.guest)
-		tb.StartPool(ctx) // starts warm pool if tart-pool-size > 0
-		return tb
+		return provider.NewTartProviderWithCoordinator(rt.config, rt.logger, rt.tart.host, rt.tart.guest)
 	}
 	if rt.appleContainer {
 		return provider.NewAppleContainerProvider(rt.config)
 	}
 	if rt.seatbelt {
 		return provider.NewSeatbeltProvider(rt.config)
-	}
-	if rt.windowsUTM {
-		return provider.NewWindowsUTMProvider(rt.config, rt.logger)
 	}
 	dp := provider.NewDockerProviderWithCoordinator(rt.config, rt.docker.client, rt.logger, rt.docker.pulls)
 	dp.EnableDiagnosticLogs(deps.captureLogs && deps.diagnostics != nil)

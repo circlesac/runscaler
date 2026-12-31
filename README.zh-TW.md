@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/ysya/runscaler)](https://github.com/ysya/runscaler/releases)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/ysya/runscaler)](https://go.dev)
-[![授權條款](https://img.shields.io/badge/license-Runscaler%20Community-blue)](LICENSE)
+[![授權條款](https://img.shields.io/badge/license-SUL%201.0-blue)](LICENSE)
 [![Go Report Card](https://goreportcard.com/badge/github.com/ysya/runscaler)](https://goreportcard.com/report/github.com/ysya/runscaler)
 
 [官網](https://runscaler.ysya.dev/zh-TW.html) · [設定產生器](https://runscaler.ysya.dev/configure/zh-TW.html) | [English](README.md) | [繁體中文](README.zh-TW.md)
@@ -23,6 +23,7 @@ runner 映像檔與快取格式；修訂版本則以維持相容性為目標。�
 ## 何時選擇 Runscaler
 
 - 你有 Docker 主機，希望依 GitHub Actions 工作需求自動建立用完即移除的 runner，並且不需要維運 Kubernetes。
+- 若要在 Windows x64 主機上測試 Windows 工作，可試用 [Hyper-V 隔離容器預覽版](images/actions-runner-windows/README.zh-TW.md)。
 - 你有 Apple Silicon Mac，希望透過 Tart 為工作建立全新的 macOS 或 arm64 Linux VM。
 - 你希望每台主機透過一個 Go 執行檔、TOML 設定與 CLI 診斷管理多個規模集。
 
@@ -86,9 +87,8 @@ Go cache-v2 接收器。具備快取能力的 runner 與 BuildKit 容器透過
 - **每個工作獨立的 Docker-in-Docker** — 可選用私人、用完即丟的 daemon，預設仍維持共用主機 socket
 - **透過 Tart 執行 macOS 與 Linux VM** — 使用原生 Apple Virtualization.framework，搭配 APFS 寫入時複製（Copy-on-Write）複製機制
 - **Tart 網路** — 預設使用共用 NAT，也可選擇橋接至主機網路介面
-- **VM 預熱集區** — 預先啟動 Tart VM，即時接手工作（約 2 秒，冷啟動則約需 30 秒）
 - **原生 Actions 快取（Docker 選用）** — 內建 cache-v2 接收器，提供主機本機保留設定與狀態資訊
-- **共用工作磁碟區** — 可選用具名 Docker 磁碟區，讓工作明確交接檔案；舊快取磁碟區掛載目前仍在 sunset 期間
+- **共用工作磁碟區** — 可選用具名 Docker 磁碟區，讓工作明確交接檔案
 - **支援多個組織** — 單一程序即可管理多個 runner 規模集，並混用 Docker 與 Tart 供應器
 - **容量自我修復** — 若容器／VM 在 GitHub 回報工作完成前退出，會自動補上
 - **安全重新啟動** — SIGTERM／SIGQUIT 會停止接收新工作並等待執行中的工作完成；啟動時會回收強制終止後遺留的容器／VM
@@ -202,24 +202,31 @@ jobs:
 
 ## 升級前準備
 
-已移除 `runner init`。既有設定檔與已安裝服務可繼續使用；建立新設定檔請用
-[設定產生器](https://runscaler.ysya.dev/configure/zh-TW.html)，並在主機上填入憑證。
+**v0.25.0 之後已移除 Tart 的預熱 VM（warm pool）。** 重啟服務前，請移除 `[tart] pool-size`、各規模集對應的設定
+與 `--tart-pool-size` 旗標。仍設定 `pool-size` 的設定檔無法載入，設為 `0` 也一樣。
+若要在工作抵達前備好 runner，請設定 `min-runners`：固定數量，或以 `"auto"` 在有需求時多備一台。
+每個 Tart runner 現在都從全新的 clone 啟動，Linux 規模集最多執行 `max-runners` 台 VM。
+詳見[設定說明](docs/configuration.zh-TW.md)。最後支援 `pool-size` 的版本為
+[v0.25.0](https://github.com/ysya/runscaler/releases/tag/v0.25.0)。
 
-**Actions 快取設定 sunset（本版尚未移除）：** 使用內建 Go 接收器的 Docker scale set
-應設定 `native-actions-cache = true`，並在 `actions-cache-url` 與
-`[actions-cache].advertise-url` 相同時移除前者。管理程序會自動帶入該 URL。
-舊的原生 URL 設定目前仍可運作，但 `runner validate`、啟動日誌與
-`runner update --check` 會提醒在未來的破壞相容版本前完成遷移。外部接收器仍支援
-明確 URL。全域 `advertise-url` 仍須保留，並確保 runner 與 BuildKit 容器可連線。
-請在工作排空後修改、驗證設定，再重啟選定服務；這項設定變更不搬移或刪除快取資料。
-舊版 binary 無法偵測其發布後才新增的 sunset 警告，因此更新前仍須閱讀目標版本的
-release notes。
-舊的 `docker.cache-volumes` 與 `[[docker.cache]]` 掛載也在 sunset 期間，
-仍依原有容量設定運作。先把 workflow 遷移至 Actions cache 並驗證熱快取命中，
-再移除掛載或處理舊資料。
-最早移除檢討版與驗收條件記在 [issue #41](https://github.com/ysya/runscaler/issues/41)：
-原生 URL 舊用法為 v0.22.0、舊快取 volumes 為 v0.24.0。到版號不會自動移除；
-若遷移條件未達成，就延後破壞相容變更。
+**v0.24.0 之後的快取設定有破壞相容性變更。** 使用以下設定的服務，請先完成遷移再重啟。
+
+- 從 TOML 移除 `docker.cache-volumes`、`[[docker.cache]]` 及各規模集對應的設定，包括
+  `cache-volumes = []` 與 `cache = []` 空覆寫。這些設定都會讓驗證失敗。
+  把工具快取改成工作流程中的快取步驟，用兩個不同的 runner 確認首次能寫入、再次能命中，
+  並保留舊 Docker 磁碟區供回復。詳見[遷移至 Actions cache](docs/caching.zh-TW.md#遷移至-actions-cache)。
+- 使用內建接收器時，保留 `[actions-cache].advertise-url`，在 Docker 規模集設定
+  `native-actions-cache = true`，並移除與該網址相同的 `actions-cache-url`。
+  即使已啟用原生快取，重複指定網址仍會讓驗證失敗。使用外部接收器的規模集可指定
+  不同的 `actions-cache-url`，並關閉該規模集的原生快取。工作之間仍可透過
+  `shared-volume` 傳遞檔案。
+
+備份原本的執行檔與設定，用 `/path/to/new/runner validate --config /absolute/path/config.toml`
+驗證修改後的檔案，再排空工作並重啟服務。若需回復，先排空受影響的工作，再一併還原
+執行檔、設定與工作流程版本。最後支援上述舊設定的版本為 [v0.24.0](https://github.com/ysya/runscaler/releases/tag/v0.24.0)。
+
+已移除 `runner init`。建立新設定檔請用
+[設定產生器](https://runscaler.ysya.dev/configure/zh-TW.html)，並在主機上填入憑證。
 
 歷史更名相容期已結束。後續 release 僅產出 `runner-*` 壓縮檔，不再支援 `migrate` 指令、根指令 `runner --config` 直接啟動、`--backend`、自動搜尋 `runscaler` 設定目錄、舊服務名稱與 `RUNSCALER_TOKEN` 備援。啟動 manager 請使用 `runner run --config /absolute/path/config.toml`。
 
@@ -230,6 +237,7 @@ release notes。
 | `backend` | `provider` |
 | `docker.shared-volume-ttl` | `docker.shared-volume-max-age` |
 | `tart.cache-space-budget` | `tart.cache-budget` |
+| `tart.pool-size`、`--tart-pool-size` | `min-runners` |
 | `RUNSCALER_TOKEN` 備援 | `RUNNER_TOKEN` |
 
 已移除的 TOML 設定鍵會明確報錯，不會自動翻譯或忽略。仍使用更名過渡期格式的安裝，須先手動準備目前的 binary、config 與服務定義，再升級至此版本。既有資料與舊備份檔案保持原樣。已使用目前 `runner` 格式的 Linux root 系統服務仍受支援，更新與 `--force` 都保留原身分。
@@ -240,8 +248,8 @@ release notes。
 
 ## 授權條款
 
-Runscaler 採用 [Runscaler Community License 1.0](LICENSE)，以 n8n 的 Sustainable Use License 1.0 為基礎。個人、非商業及企業內部使用皆可免費使用，包括為自家產品執行 CI/CD。
+Runscaler 採用 [Sustainable Use License 1.0（SUL）](LICENSE)。個人、非商業及企業內部用途可免費使用，包括為自家產品執行 CI/CD。使用時須保留原有的版權和授權聲明。
 
-販售 Runscaler，或將它用於對客戶提供的付費產品或服務，須事先取得維護者的書面授權。即使只在付費主機代管或 CI/CD 服務的後台執行，客戶無法直接操作或無須另付費，也適用此限制。
+SUL 允許以非商業目的免費散布。販售 Runscaler 或將它作為付費代管服務提供，需要另行取得授權。公司自用 CI/CD、付費代管和 Provider 整合的例子請見[授權常見問題](https://runscaler.ysya.dev/guide/zh-TW.html#license)。
 
 先前以 MIT 發布的版本（包括 v0.23.0）繼續適用 [MIT 授權](https://github.com/ysya/runscaler/blob/v0.23.0/LICENSE)。原始授權全文與版權聲明收錄於 `LICENSE` 的歷史授權附錄。

@@ -9,6 +9,7 @@ export const globalFields = [
   field('health-address', 'text', 'Health check address', '健康檢查位址', 'ヘルスチェックのアドレス', { value: '127.0.0.1' }),
   field('dry-run', 'bool', 'Dry run', '模擬執行', 'ドライラン'),
   field('log-file', 'text', 'Log file (empty string disables)', '紀錄檔路徑（空字串停用）', 'ログファイル（空文字列で無効）'),
+  field('lock-file', 'text', 'Listener lock file (optional absolute path)', '監聽鎖定檔路徑（選填，絕對路徑）', 'リスナーのロックファイル（任意、絶対パス）'),
   field('concurrent', 'number', 'Host-wide concurrent limit (0 = automatic)', '主機同時執行上限（0 為自動）', 'ホスト全体の同時実行数（0 で自動）', { min: 0 }),
   field('drain-timeout', 'duration', 'Shutdown drain timeout', '停止服務時等待工作完成的時間', '終了時にジョブの完了を待つ時間', { placeholder: '2h' }),
 ];
@@ -24,8 +25,8 @@ export const setFields = [
   field('app-key-source', 'select', 'Private-key source', '私鑰來源', '秘密鍵の参照方法', { visible: 'app', value: 'file', choices: ['file', 'env'] }),
   field('key-file', 'text', 'Private-key file path on host', '主機上的私鑰檔案路徑', 'ホスト上の秘密鍵ファイルのパス', { visible: 'app-file', placeholder: '/etc/runner/app.pem' }),
   field('key-env', 'text', 'Private-key environment variable name', '私鑰環境變數名稱', '秘密鍵の環境変数名', { visible: 'app-env', helpEn: 'Enter only the variable name, never the private key.', helpZh: '只輸入變數名稱，不要貼上私鑰。', helpJa: '変数名だけを入力してください。秘密鍵を貼り付けないでください。' }),
-  field('max-runners', 'number', 'Maximum runners *', '最多 runner 數量 *', 'ランナー数の上限 *', { value: '10', min: 1 }),
-  field('min-runners', 'number', 'Warm runner minimum', '常駐 runner 下限', '待機ランナー数の下限', { min: 0 }),
+  field('max-runners', 'number', 'Maximum runners *', '最多 runner 數量 *', 'ランナー数の上限 *', { value: '10', min: 1, helpEn: 'For Tart, the guest OS is detected from the image. macOS guests run at most two VMs per host; larger values are capped at two.', helpZh: '使用 Tart 時會從映像檔偵測 guest OS。macOS guest 每台主機最多兩台 VM，較大的值會限制為 2。', helpJa: 'Tart ではゲスト OS をイメージから判別します。macOS ゲストはホストあたり最大 2 台で、これより大きい値は 2 台に制限されます。' }),
+  field('min-runners', 'number-or-auto', 'Minimum idle runners (number or auto)', '待命 runner 下限（整數或 auto）', '待機ランナー数の下限（整数または auto）', { min: 0, placeholder: '0' }),
   field('labels', 'lines', 'Additional labels (one per line)', '其他標籤（每行一個）', '追加ラベル（1 行に 1 つ）'),
   field('runner-group', 'text', 'Runner group', 'Runner 群組', 'ランナーグループ', { placeholder: 'default' }),
   field('runner-image', 'text', 'Runner image *', 'Runner 映像檔 *', 'ランナーイメージ *', { value: 'ghcr.io/actions/actions-runner:latest' }),
@@ -50,8 +51,15 @@ export const dockerFields = [
   field('memory', 'number', 'Runner memory limit (MB; 0 = unlimited)', 'Runner 記憶體上限（MB；0 為無上限）', 'ランナーのメモリ上限（MB、0 で無制限）', { min: 0 }),
   field('cpu', 'number', 'Runner CPU cores (0 = unlimited)', 'Runner CPU 核心數（0 為無上限）', 'ランナーの CPU コア数（0 で無制限）', { min: 0 }),
   field('pids-limit', 'number', 'Runner PID limit (0 = unlimited)', 'Runner PID 上限（0 為無上限）', 'ランナーの PID 上限（0 で無制限）', { min: 0 }),
+  field('isolation', 'text', 'Isolation (hyperv for Windows x64 preview)', '隔離模式（Windows x64 預覽使用 hyperv）', '分離モード（Windows x64 プレビューでは hyperv）', { placeholder: 'hyperv' }),
   field('platform', 'text', 'Docker platform', 'Docker 平台', 'Docker プラットフォーム', { placeholder: 'linux/amd64' }),
   field('network', 'text', 'Existing Docker network', '既有 Docker 網路', '既存の Docker ネットワーク'),
+  field('env', 'lines', 'Runner environment variables (one NAME=value per line)', 'Runner 環境變數（每行一個 NAME=value）', 'ランナーの環境変数（1 行に 1 つの NAME=value）', {
+    placeholder: 'HTTPS_PROXY=http://proxy.internal:3128',
+    helpEn: 'Every job can read these values. Do not enter secrets. Only the runner container receives these variables. In DinD mode, the Docker daemon does not use these proxy settings when pulling images.',
+    helpZh: '所有工作都能讀取這些值，請勿輸入機密資訊。這些變數只會傳給 runner 容器。在 DinD 模式下，Docker daemon 拉取映像檔時不會套用這裡的 proxy 設定。',
+    helpJa: 'すべてのジョブがこれらの値を読み取れるため、機密情報は入力しないでください。これらの変数はランナーコンテナにのみ渡されます。DinD モードでは、Docker デーモンがイメージを取得する際に、ここで指定したプロキシ設定は適用されません。',
+  }),
   field('shared-volume-name', 'text', 'Shared volume name', '共用 volume 名稱', '共有ボリューム名'),
   field('shared-volume-max-age', 'duration', 'Shared volume file max age', '共用 volume 檔案最長保留時間', '共有ボリューム内のファイルの保持期間', { helpEn: 'Without this setting, shared files are not automatically reclaimed.', helpZh: '未設定時，共用檔案不會自動回收。', helpJa: 'この設定を省略すると、共有ファイルは自動削除されません。' }),
   field('shared-volume-cleanup-interval', 'duration', 'Shared volume cleanup interval', '共用 volume 清理間隔', '共有ボリュームのクリーンアップ間隔'),
@@ -64,9 +72,7 @@ export const dockerFields = [
   field('build-cache-max-age', 'duration', 'Docker build cache max age', 'Docker build cache 最長保留時間', 'Docker ビルドキャッシュの保持期間'),
   field('build-cache-budget', 'number', 'Docker build cache budget (GB)', 'Docker build cache 容量上限（GB）', 'Docker ビルドキャッシュの容量上限（GB）', { min: 0 }),
   field('actions-cache-url', 'url', 'External Actions cache URL', '外部 Actions 快取網址', '外部 Actions キャッシュの URL', { helpEn: 'Requires a cache-capable runner image; URL must end with /.', helpZh: '需要支援快取的 runner 映像檔；網址須以 / 結尾。', helpJa: 'キャッシュ対応のランナーイメージが必要です。URL の末尾は / にしてください。' }),
-  field('native-actions-cache', 'bool', 'Use manager native Actions cache', '使用管理程序內建 Actions 快取', '管理プロセス内蔵の Actions キャッシュを使用', { helpEn: 'Also enable and configure the global native receiver.', helpZh: '還需啟用並設定全域內建接收端。', helpJa: 'グローバル設定の内蔵キャッシュ受信機能も有効にして設定してください。' }),
-  field('cache-volumes', 'lines', 'Legacy cache volumes (name:/container/path per line)', '舊版 cache volumes（每行 name:/容器路徑）', '旧形式のキャッシュボリューム（1 行に 名前:/コンテナ内のパス）', { legacy: true }),
-  field('cache', 'cache', 'Legacy budgeted cache volumes (name | path | budget | on-exceed)', '舊版有容量上限的 cache volumes（名稱 | 路徑 | 上限 | 超限處理）', '容量制限付きの旧形式キャッシュ（名前 | パス | 容量上限 | 超過時の処理）', { legacy: true, helpEn: 'One entry per line. Example: gradle | /home/runner/.gradle | 20GB | warn (or wipe)', helpZh: '每行一筆。例如：gradle | /home/runner/.gradle | 20GB | warn（或 wipe）', helpJa: '1 行に 1 件入力します。例：gradle | /home/runner/.gradle | 20GB | warn（または wipe）' }),
+  field('native-actions-cache', 'bool', 'Use manager native Actions cache', '使用管理程序內建 Actions 快取', '管理プロセス内蔵の Actions キャッシュを使用', { helpEn: 'Enable the global native receiver and leave the external Actions cache URL blank.', helpZh: '請啟用全域內建接收端，並將外部 Actions 快取網址留白。', helpJa: 'グローバル設定の内蔵キャッシュ受信機能を有効にし、外部 Actions キャッシュの URL は空欄にしてください。' }),
 ];
 
 export const tartFields = [
@@ -74,7 +80,6 @@ export const tartFields = [
   field('runner-dir', 'text', 'Runner directory inside VM', 'VM 內 runner 目錄', 'VM 内のランナーディレクトリ', { placeholder: '/Users/admin/actions-runner', helpEn: 'Default: /Users/admin/actions-runner for macOS guests, /home/admin/actions-runner for Linux guests.', helpZh: '預設：macOS guest 為 /Users/admin/actions-runner，Linux guest 為 /home/admin/actions-runner。', helpJa: '既定のパスは macOS ゲストでは /Users/admin/actions-runner、Linux ゲストでは /home/admin/actions-runner です。' }),
   field('cpu', 'number', 'VM CPU cores', 'VM CPU 核心數', 'VM の CPU コア数', { min: 0 }),
   field('memory', 'number', 'VM memory (MB)', 'VM 記憶體（MB）', 'VM のメモリ（MB）', { min: 0 }),
-  field('pool-size', 'number', 'Pre-warmed VMs', '預先啟動的 VM 數量', '事前起動する VM 数', { min: 0, helpEn: 'Guest OS is detected from the image. macOS guests run at most two VMs per host; larger max-runners values are capped at two. Linux guests run up to max-runners plus pool-size VMs.', helpZh: '會從映像檔偵測 guest OS。macOS guest 每台主機最多兩台 VM，較大的 max-runners 值會限制為 2；Linux guest 最多執行 max-runners 加 pool-size 台 VM。', helpJa: 'ゲスト OS はイメージから判別します。macOS ゲストはホストあたり最大 2 台で、max-runners が大きくても 2 台に制限されます。Linux ゲストは max-runners と pool-size の合計台数まで起動します。' }),
   field('mtu', 'number', 'Guest MTU (0 = auto, -1 = off)', 'VM MTU（0 自動，-1 停用）', 'ゲストの MTU（0 で自動、-1 で無効）', { min: -1, max: 1500 }),
   field('dns', 'lines', 'Guest DNS IPs (one per line)', 'VM DNS IP（每行一個）', 'ゲストの DNS IP（1 行に 1 つ）'),
   field('net-bridged', 'text', 'Bridged host interface', '橋接的主機網路介面', 'ブリッジ接続するホストのインターフェース', { placeholder: 'en0' }),
@@ -113,7 +118,7 @@ export const diskFields = [
   field('min-free', 'text', 'Start cleanup below free space', '低於此剩餘空間時開始清理', 'クリーンアップを開始する空き容量', { placeholder: '10%' }),
   field('target-free', 'text', 'Cleanup target free space', '清理目標剩餘空間', 'クリーンアップ後の目標空き容量', { placeholder: '20%' }),
   field('interval', 'duration', 'Disk check interval', '磁碟檢查間隔', 'ディスクの確認間隔', { placeholder: '1h' }),
-  field('max-tier', 'number', 'Maximum cleanup tier (1–4)', '最高清理等級（1–4）', 'クリーンアップの最大レベル（1～4）', { min: 1, max: 4, helpEn: 'Tier 4 can wipe legacy cache volumes.', helpZh: '第 4 級可能清空舊版 cache volume。', helpJa: 'レベル 4 では旧形式のキャッシュボリュームを空にする場合があります。' }),
+  field('max-tier', 'number', 'Maximum cleanup tier (1–4)', '最高清理等級（1–4）', 'クリーンアップの最大レベル（1～4）', { min: 1, max: 4, helpEn: 'Tier 4 can remove all unused build cache on the Docker daemon.', helpZh: '第 4 級可能清除 Docker daemon 上所有未使用的建置快取。', helpJa: 'レベル 4 では Docker デーモン上の未使用のビルドキャッシュがすべて削除される場合があります。' }),
 ];
 
 export const diagnosticsFields = [

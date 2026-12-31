@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -28,7 +29,7 @@ var validateCmd = &cobra.Command{
 }
 
 func init() {
-	validateCmd.Flags().Bool("preflight", false, "Pull Docker runner images and ensure Tart images are available")
+	validateCmd.Flags().Bool("preflight", false, "Prepare runner images (local image check for Windows)")
 }
 
 func runValidate(cmd *cobra.Command, args []string) error {
@@ -67,10 +68,7 @@ func runValidate(cmd *cobra.Command, args []string) error {
 	// Test every distinct Docker socket used by resolved scale sets.
 	if needsDocker {
 		for socket := range groupDockerScaleSets(scaleSets) {
-			dockerClient, err := dockerclient.New(
-				dockerclient.FromEnv,
-				dockerclient.WithHost("unix://"+socket),
-			)
+			dockerClient, err := newDockerClient(socket)
 			if err != nil {
 				fmt.Printf("  ✗ Docker client for %s: %s\n", socket, err)
 				return fmt.Errorf("validation failed")
@@ -79,13 +77,16 @@ func runValidate(cmd *cobra.Command, args []string) error {
 			if err != nil {
 				_ = dockerClient.Close()
 				fmt.Printf("  ✗ Docker connectivity at %s: %s\n", socket, err)
+				if runtime.GOOS == "windows" {
+					return fmt.Errorf("check Docker Desktop Windows containers mode and local named pipe access")
+				}
 				fmt.Println("\n  Possible fixes:")
 				fmt.Println("  1. Ensure Docker is running")
 				fmt.Println("  2. Add your user to the docker group: sudo usermod -aG docker $USER")
 				fmt.Println("  3. Re-login or run: newgrp docker")
 				return fmt.Errorf("validation failed")
 			}
-			if err := requireDockerAPIVersion(ping.APIVersion, dockerClient.ClientVersion()); err != nil {
+			if err := checkDockerEngine(ping, dockerClient.ClientVersion(), runtime.GOOS); err != nil {
 				_ = dockerClient.Close()
 				fmt.Printf("  ✗ Docker at %s: %s\n", socket, err)
 				return fmt.Errorf("validation failed")
@@ -166,9 +167,6 @@ func validateLocalConfig(cfg config.Config, out io.Writer) ([]config.ScaleSetCon
 		fmt.Fprintf(out, "  ✗ config: %s\n", w)
 		problemCount++
 	}
-	for _, d := range cfg.Deprecations {
-		fmt.Fprintf(out, "  ⚠ config: %s\n", d)
-	}
 	for _, err := range cfg.GlobalValidationErrors() {
 		fmt.Fprintf(out, "  ✗ global config: %s\n", err)
 		problemCount++
@@ -189,8 +187,8 @@ func validateLocalConfig(cfg config.Config, out io.Writer) ([]config.ScaleSetCon
 		return nil, fmt.Errorf("validation failed")
 	}
 	for i, ss := range scaleSets {
-		fmt.Fprintf(out, "  ✓ scaleset[%d] %q — provider=%s url=%s max=%d min=%d\n",
-			i, ss.ScaleSetName, ss.Provider, ss.RegistrationURL, ss.MaxRunners, ss.MinRunners)
+		fmt.Fprintf(out, "  ✓ scaleset[%d] %q — provider=%s url=%s max=%d min=%v\n",
+			i, ss.ScaleSetName, ss.Provider, ss.RegistrationURL, ss.MaxRunners, ss.MinRunners.ConfigValue())
 	}
 	return scaleSets, nil
 }

@@ -30,6 +30,8 @@
 
 ## 設定檔（TOML）
 
+[Windows x64 預覽版](../images/actions-runner-windows/README.zh-TW.md)請使用隨附範例，指定 Hyper-V 隔離和本機 Windows 映像，並關閉工作容器的 Docker 引擎存取權。下文的 Docker socket、清理及日誌預設值適用於 Linux 和 macOS。
+
 **Docker 供應器（預設）：**
 
 ```toml
@@ -91,11 +93,17 @@ daemon-mode = "dind"
 # platform = "linux/amd64"     # applies to both runner and daemon images
 ```
 
+**私有 registry 映像檔。** 請用執行 Runscaler 的帳號執行 `docker login <registry>`。
+啟動或補拉本機缺少的 runner、DinD 映像檔時，Runscaler 會依該映像檔的 registry，
+從 `$DOCKER_CONFIG/config.json` 或預設的 `$HOME/.docker/config.json` 查找憑證。
+沒有已儲存憑證的 registry 會使用匿名下載。若以系統服務執行，請設定服務帳號的 Docker 登入資料。
+若使用 credential helper，服務的 `PATH` 須能找到它，服務帳號也須能存取其憑證儲存區。
+
 `docker.socket` 一律選擇用於建立資源的外層 daemon；DinD 模式不會把它的 socket 掛載至工作使用的任何容器。daemon 映像檔預設為 `docker:29-dind`，啟動時會在各設定的外層 daemon 準備 runner 與 daemon 映像檔。DinD 支援 Linux 映像檔與標準的 `/home/runner` 安裝配置；`platform` 必須同時受到兩個映像檔支援。daemon 的限制與 runner 的 `memory`、`cpu`、`pids-limit` 分開套用，規劃容量時須包含兩個容器及 daemon 內執行的工作負載。
 
 每個 runner 都會取得新的 daemon，包括 `min-runners` 保留的閒置預備執行個體。啟動流程會在 `dind-startup-timeout` 內等待 `docker info` 確認就緒，再啟動 runner；daemon 故障時，也會停止其 runner。工作完成或取消後，會移除該 daemon、內部容器、映像檔、網路、daemon 建立的具名磁碟區、建置快取與執行個體的暫存儲存空間，不會把 daemon 重複用於下一個工作。啟動或清理中斷時，帶有歸屬標籤的殘留資源可由啟動時清理或 `runner doctor --fix` 回收。
 
-runner 使用私人 Unix socket，並與 daemon 共用網路命名空間，因此內部服務發布的連接埠可透過 runner 的 localhost 存取。工作目錄與 runner externals 會以相同路徑掛載至兩個容器。明確設定的 `shared-volume` 與快取磁碟區也會鏡像掛載至相同路徑，保留原本的持久保存與保留政策；其中的檔案仍會跨工作共用。其他內部 bind mount 的來源路徑則指向 daemon 容器的檔案系統。DinD 模式下，共用／快取路徑不得互相重疊，也不得等於、包含或位於 `/var/run`、`/run`、`/var/lib/docker`、`/home/runner/_work`、`/home/runner/externals` 之下。
+runner 使用私人 Unix socket，並與 daemon 共用網路命名空間，因此內部服務發布的連接埠可透過 runner 的 localhost 存取。工作目錄與 runner externals 會以相同路徑掛載至兩個容器。明確設定的 `shared-volume` 也會掛載至兩個容器的相同路徑，其中的檔案可跨工作共用。其他內部 bind mount 的來源路徑則指向 daemon 容器的檔案系統。DinD 模式下，共用磁碟區路徑不得等於、包含或位於 `/var/run`、`/run`、`/var/lib/docker`、`/home/runner/_work`、`/home/runner/externals` 之下。
 
 `workspace-root` 僅適用於主機 socket 模式，不能與 `dind` 或 `none` 搭配。DinD 已共用私人工作目錄，不需要主機 socket 代理。`network` 可選擇具名網路，但不能使用 `host` 或 `container:<id>`。
 
@@ -108,7 +116,9 @@ runner 使用私人 Unix socket，並與 daemon 共用網路命名空間，因�
 runner 內的路徑仍固定，讓快取用戶端維持相同的版本鍵。工作完成或取消後，清理程序
 會移除使用 workspace bind 的子容器及該 volume。管理程式異常結束後，重啟時會
 回收未使用的 workspace volume 與 socket 目錄，並保留仍有 Docker 容器掛載的
-volume。此選項需搭配 `dind = true`。
+volume。此選項需搭配 `dind = true`。代理只轉換這些 bind 路徑，其他 Docker API
+請求會原樣轉送到主機 daemon，因此工作仍擁有[安全性與隔離](security.zh-TW.md)所述、
+等同主機 root 的存取權。
 
 當 runner 使用 `docker buildx` 建置映像檔（例如透過 `docker/setup-buildx-action`）時，每次執行都可能留下 BuildKit builder 容器，以及容量達數 GB 的 `buildx_buildkit_*_state` 磁碟區。在持續運作、共用同一個 Docker daemon 的主機上，這些資源會不斷累積，直到磁碟空間耗盡。若 daemon 專供 runner 使用，可設定 `buildx-cleanup = true` 啟用清理；runner 接著會移除建立時間超過 `buildx-cleanup-ttl` 的 builder。若持續保留的 builder 或其他工作負載也共用該 daemon，請勿啟用。
 
@@ -133,7 +143,6 @@ log-level = "info"
 cpu = 4                  # CPU cores per VM (0 = use image default)
 memory = 8192            # Memory in MB per VM (0 = use image default)
 runner-dir = "/Users/admin/actions-runner"  # default
-pool-size = 2            # pre-warm 2 VMs for instant job pickup (~2s vs ~30s cold boot)
 # home = "/Volumes/Data/tart"          # TART_HOME for the tart CLI ("" = ~/.tart)
 # cache-budget = 80                    # cap OCI/IPSW cache to N GB via `tart prune` (0 = disabled)
 # cache-cleanup-interval = "24h"       # how often the prune sweep runs
@@ -144,10 +153,13 @@ pool-size = 2            # pre-warm 2 VMs for instant job pickup (~2s vs ~30s co
 
 runscaler 會在啟動時從 Tart 映像檔偵測 guest OS，無須新增設定。macOS guest
 共用每台主機兩台 VM 的上限；`max-runners` 大於 2 時會限制為 2。
-macOS 規模集的 `min-runners` 或 `pool-size`，個別或合計超過 2 時會停止啟動。
-Linux guest 不占 macOS 名額；每組最多執行 `max-runners` 台使用中的 VM，另加
-`pool-size` 台預熱 VM。省略 `max-runners` 時預設為 10，請依主機 CPU 與記憶體
-調整。
+macOS 規模集的 `min-runners`，個別或合計超過 2 時會停止啟動。
+Linux guest 不占 macOS 名額；每組最多執行 `max-runners` 台 VM。省略
+`max-runners` 時預設為 10，請依主機 CPU 與記憶體調整。
+
+VM 開機大約需要半分鐘。若希望工作送達前就有 runner 待命，請設定
+`min-runners`：固定數量，或以 `auto` 在有需求時多備一台。`[tart] pool-size`
+設定與 `--tart-pool-size` 旗標已移除，仍設定 `pool-size` 的設定檔將無法載入。
 
 <a id="linux-guests"></a>
 
@@ -221,18 +233,36 @@ gh api repos/<owner>/<repo>/actions/runners/deprecations/<version>   # runtime_d
 
 <a id="github-app-authentication"></a>
 
+## Runner 環境變數
+
+`env` 會在 runner 容器中加入 `NAME=value` 變數，例如 proxy 設定，或自訂 runner
+映像檔會讀取的端點：
+
+```toml
+[docker]
+env = ["HTTPS_PROXY=http://proxy.internal:3128", "NO_PROXY=localhost"]
+```
+
+`[scaleset.docker]` 中的清單會取代 `[docker]` 的清單。Runscaler 保留了
+`ACTIONS_RUNNER_INPUT_JITCONFIG`、`DOCKER_HOST` 與 `SHARED_DIR`，不能在
+`env` 中指定這些變數。若該規模集已設定本機 Actions 快取，也不能在 `env` 中指定
+`CUSTOM_ACTIONS_RESULTS_URL`。所有工作以及能存取 Docker daemon 的人都能讀取這些值，
+請勿填入機密資訊。
+
+這些變數只會傳給 runner 容器。在 `daemon-mode = "dind"` 模式下，專用的 Docker daemon
+拉取映像檔時不會套用這裡的 proxy 設定。
+
 ## 主機本機 Actions 快取（opt-in）
 
 使用內建 Go 接收器時，在 `[scaleset.docker]` 設定 `native-actions-cache = true`；
 管理程序會自動採用 `[actions-cache].advertise-url`。預設為 false，也可以在 scale set
-用 false 覆寫繼承的 true。既有的 `actions-cache-url` 仍可指定外部接收器等明確端點；
-若與 `native-actions-cache = true` 同時設定或繼承，URL 必須與全域 advertise URL 相同。
-建議逐一 scale set 啟用，並先針對實際架構完成快取驗收；canary 驗證期間請固定
-映像 digest。統一的 `actions-runner` 映像可支援官方與本機快取，單純 fork base image
-仍不夠；最終映像必須提供
-Runscaler 的 capability checker，先驗證能力再接收工作。
-舊的明確 URL 若指向內建接收器，Runscaler 會顯示不阻斷執行的 sunset 警告；
-啟用新開關後可移除重複的 URL。外部接收器 URL 不列入淘汰範圍。
+用 false 覆寫繼承的 true。原生模式請省略 `actions-cache-url`。若 `[docker]`
+設有預設外部 URL，可以在 `[scaleset.docker]` 指定 `actions-cache-url = ""` 以清除繼承值。
+若它與已啟用的原生接收器的 `advertise-url` 相同，即使已設定
+`native-actions-cache = true`，仍會驗證失敗。若使用外部接收器，請在該規模集
+關閉原生模式，並指定不同的 `actions-cache-url`。
+請使用統一的 `actions-runner` 映像，並在測試規模集固定映像 digest。
+最終映像須具備 Runscaler 的 capability checker，能在接受工作前確認快取能力。
 
 端點必須是有 host 與結尾實際斜線的完整 HTTP(S) URL，不能有帳密、query 或 fragment。
 驗證錯誤不會回顯輸入的敏感值，也不會自動修正或正規化 URL。實際 runner 與旁系
@@ -250,19 +280,14 @@ runner-image = "ghcr.io/ysya/actions-runner:latest"
 [scaleset.docker]
 platform = "linux/amd64"
 native-actions-cache = true
-# cache-volumes = [] # 只有需要關閉繼承的掛載時才設定
-# cache = []         # 只有需要關閉繼承的掛載時才設定
 ```
 
-服務與資料不可歸屬於 runner，也不可放進一般可清空的快取掛載。
-詳見[服務設定、client 範圍與回復方式](local-actions-cache.zh-TW.md)。
-回復時先 drain 並停用受影響的 opt-in scale set，再還原設定；直接關閉原生快取開關並恢復
-原 cache action 會重新使用 GitHub cache。空字串覆寫是設定語意，不是保證資料只留
-本機的回復程序。
+接收器資料應放在工作掛載範圍之外。回復時先排空受影響的規模集，再還原先前的端點和設定。
+若關閉原生快取後直接執行原有的快取 action，資料可能會傳至 GitHub。
+詳見[服務設定、支援的 client 與回復方式](local-actions-cache.zh-TW.md)。
 
-`cache-volumes` 與 `[[docker.cache]]` 已開始 sunset；現有設定仍照常掛載並執行
-原本的容量政策，直到從設定移除為止。切換 workflow 或處理舊 Docker volume 前，
-請先依照[遷移步驟](caching.zh-TW.md#遷移至-actions-cache)驗收。
+從 v0.24.0 或更早版本升級時，請從全域及各規模集的 Docker 設定移除
+`cache-volumes` 與 `cache`，包括空覆寫。詳見[遷移至 Actions cache](caching.zh-TW.md#遷移至-actions-cache)。
 
 <a id="native-go-receiver-opt-in"></a>
 
@@ -292,7 +317,6 @@ GitHub token issuer／JWKS 與 Results 上游；可信任的 HTTPS issuer 可同
 接收器；scale set 會自動取得 advertise URL。其他 scale set 保留原有端點。
 啟用後，文字版與 JSON 版 `runner status` 會回報原生快取的就緒狀態、項目數與容量；
 文字版也會顯示相對於共用保留目標的用量。`runner cache` 可查看更詳細的儲存資訊。
-只有需要關閉繼承的掛載時，才需設定空的 `cache-volumes = []` 與 `cache = []`。
 
 ## GitHub App 驗證
 
@@ -359,7 +383,7 @@ runner run --url https://github.com/org --name my-runners
 token = "env:GITHUB_TOKEN"  # reads from $GITHUB_TOKEN at startup
 ```
 
-優先順序：`--token` 旗標 > `RUNNER_TOKEN` 環境變數 > 設定檔值（包含 `env:` 解析）。
+優先順序：`--token` 旗標 > 設定檔值（包含 `env:` 解析）> `RUNNER_TOKEN` 環境變數。`RUNNER_TOKEN` 只是備援：只要設定了權杖就不會使用它。
 
 **多個 runner 規模集（混合使用 Docker + Tart）：**
 
@@ -391,7 +415,7 @@ max-runners = 2
 runner-image = "ghcr.io/cirruslabs/macos-golden-gate-xcode:latest"
 labels = ["self-hosted", "macOS"]
 [scaleset.tart]
-pool-size = 2
+cpu = 4
 ```
 
 <a id="cli-flags"></a>
@@ -411,10 +435,12 @@ pool-size = 2
 | `--provider` | `provider` | `docker` | 執行個體供應器（`docker` 或 `tart`） |
 | `--max-runners` | `max-runners` | `10` | 同時執行的 runner 數量上限 |
 | `--concurrent` | `concurrent` | `0`（`max-runners` 總和） | 主機上所有 runner 規模集合計的數量上限 |
-| `--min-runners` | `min-runners` | `0` | 保持預備狀態的 runner 數量下限 |
+| `--min-runners` | `min-runners` | `0` | 常駐待命數，或用 `auto` 自動預備一台 |
 | `--labels` | `labels` | `<name>` | runner 標籤（以逗號分隔） |
 | `--runner-group` | `runner-group` | `default` | runner 群組名稱 |
 | `--runner-image` | `runner-image` | `ghcr.io/actions/actions-runner:latest` | runner 映像檔（Docker 映像檔或 Tart VM 映像檔） |
+| `--docker-platform` | `[docker] platform` | 未設定 | 容器平台，Windows 請填 `windows/amd64` |
+| `--docker-isolation` | `[docker] isolation` | 未設定 | Windows 預覽版必須指定 `hyperv` |
 | `--docker-socket` | `[docker] socket` | `/var/run/docker.sock` | Docker socket 路徑（Docker 供應器） |
 | `--dind` | `[docker] dind` | `true` | 將 Docker socket 掛載至 runner（Docker 供應器） |
 | `--docker-daemon-mode` | `[docker] daemon-mode` | `""`（使用舊版設定） | `host`、`dind` 或 `none`；非空模式優先於 `--dind` |
@@ -428,7 +454,6 @@ pool-size = 2
 | `--tart-cpu` | `[tart] cpu` | `0`（映像檔預設值） | 每個 VM 的 CPU 核心數（Tart 供應器） |
 | `--tart-memory` | `[tart] memory` | `0`（映像檔預設值） | 每個 VM 的記憶體大小，單位為 MB（Tart 供應器） |
 | `--tart-runner-dir` | `[tart] runner-dir` | `/Users/admin/actions-runner`（macOS）、`/home/admin/actions-runner`（Linux） | Tart VM 內的 runner 安裝目錄 |
-| `--tart-pool-size` | `[tart] pool-size` | `0` | 預先暖機、可立即接收工作的 VM 數量 |
 | `--tart-net-bridged` | `[tart] net-bridged` | `""`（Tart 的 NAT） | 每個 VM 要橋接至的主機介面 |
 | `--tart-net-softnet` | `[tart] net-softnet` | `false` | 啟用 Tart Softnet 網路隔離；不可與橋接同時使用 |
 | `--tart-net-softnet-block` | `[tart] net-softnet-block` | `""` | 原樣傳遞封鎖規則；如 `out @host` 可封鎖預設允許的主機閘道，需要啟用 Softnet |
@@ -442,9 +467,11 @@ pool-size = 2
 | `--health-address` | `health-address` | `127.0.0.1` | 健康檢查的接聽位址 |
 | `--health-port` | `health-port` | `8080` | 健康檢查的 HTTP 連接埠（0 表示停用） |
 
-適用於整個程序的 `drain-timeout` 與進階調校設定鍵（清理、快取磁碟區、隔離）刻意設計為只能透過設定檔設定；完整清單請見 `config.example.toml`。
+適用於整個程序的 `drain-timeout` 與進階調校設定鍵（清理、Actions 快取、隔離）刻意設計為只能透過設定檔設定；完整清單請見 `config.example.toml`。
 
-與 GitLab Runner 相同，`concurrent` 限制管理程序內的 runner 總數，`max-runners` 則是各規模集的個別上限。控制器會在 JIT／供應器啟動前預留全域容量。Tart 預熱 VM 不持有此容量租約，因此數量會加在 `concurrent` 之外。系統會先預留各組 `min-runners` 下限所需的容量，再以先進先出（FIFO）順序分配剩餘容量。`concurrent = 0` 會使用套用 macOS 限制後的有效 `max-runners` 總和。
+與 GitLab Runner 相同，`concurrent` 限制管理程序內的 runner 總數，`max-runners` 則是各規模集的個別上限。控制器會在 JIT／供應器啟動前預留全域容量。系統會先預留各組 `min-runners` 下限所需的容量，再以先進先出（FIFO）順序分配剩餘容量。`concurrent = 0` 會使用套用 macOS 限制後的有效 `max-runners` 總和。
+
+設定 `min-runners = "auto"`（或使用 `--min-runners auto`）後，規模集會在有第一個 job 時才啟動 runner。有已分派的 job 時，會多準備一台給下一個 job。需求降為零後，會保留一台五分鐘，再縮回零。期間有新需求，就從下一次歸零時重新計時。每台 runner 仍只執行一個 job。備用 runner 計入規模集和全域上限，可能占用其他規模集需要的名額。自動模式預留的全域名額為零。填入整數可指定常駐待命數，預設為零。
 
 使用 `provider` TOML 設定鍵與 `--provider` 旗標選擇 Docker 或 Tart。
 
@@ -458,9 +485,9 @@ Softnet 預設仍允許 VM 存取主機閘道。若要封鎖，設定 `net-softn
 
 ## Tart clone 磁碟空間下限
 
-`[tart] clone-min-free-gb` 指定 Tart 主目錄所在檔案系統必須保留的可用 GiB；預設 0 表示停用。冷啟動會先檢查，再要求 GitHub 產生 JIT，實際 clone 前也會再次檢查。已就緒的預熱 VM 不需要 clone，仍可使用。
+`[tart] clone-min-free-gb` 指定 Tart 主目錄所在檔案系統必須保留的可用 GiB；預設 0 表示停用。每次啟動 runner 都會先檢查，再要求 GitHub 產生 JIT，實際 clone 前也會再次檢查。
 
-一般啟動會先清理孤兒 VM，再檢查 guest OS；dry run 不執行此清理。清理後仍不足以建立檢查 clone 時會拒絕啟動。執行中的供應失敗沿用既有退避重試。
+檢查 guest OS 時會直接讀取 Tart 為該映像檔保存的設定檔，只有讀不到答案時（例如映像檔尚未拉下來）才會 clone 映像檔。一般啟動會先清理孤兒 VM，再檢查 guest OS；dry run 不執行此清理。需要 clone 而清理後空間仍不足時會拒絕啟動。執行中的供應失敗沿用既有退避重試。
 
 磁碟下限不阻擋 cache 回收。若用來更新映像檔使用時間的暫存 clone 被拒絕，會記錄保護失敗並繼續清理 cache，因此之後可能需要重新拉取 runner 映像檔。Cache prune 不刪除本機 base VM 或執行中的 runner VM。
 

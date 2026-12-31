@@ -14,25 +14,14 @@ import (
 	dockerclient "github.com/moby/moby/client"
 )
 
-func (p *DockerProvider) persistentMounts() []mount.Mount {
-	var mounts []mount.Mount
-	if p.sharedVolume != "" {
-		mounts = append(mounts, mount.Mount{Type: mount.TypeVolume, Source: p.sharedVolumeName, Target: p.sharedVolume})
-	}
-	for _, v := range p.cacheVolumes {
-		mounts = append(mounts, mount.Mount{Type: mount.TypeVolume, Source: v.Volume, Target: v.Path})
-	}
-	return mounts
-}
-
 func (p *DockerProvider) startDinDInstance(ctx context.Context, name, jit string) (runnerID string, retErr error) {
 	client := p.dockerClient
-	ctx, cancel := context.WithTimeout(ctx, p.dindConfig.EffectiveDinDStartupTimeout())
+	ctx, cancel := context.WithTimeout(ctx, p.dockerConfig.EffectiveDinDStartupTimeout())
 	defer cancel()
 	if err := p.ensureRunnerImage(ctx); err != nil {
 		return "", err
 	}
-	if err := p.ensureDockerImage(ctx, p.dindConfig.EffectiveDinDImage()); err != nil {
+	if err := p.ensureDockerImage(ctx, p.dockerConfig.EffectiveDinDImage()); err != nil {
 		return "", fmt.Errorf("prepare DinD daemon image: %w", err)
 	}
 	instance := uuid.NewString()
@@ -86,15 +75,19 @@ func (p *DockerProvider) startDinDInstance(ctx context.Context, name, jit string
 	externals := vm("externals", "/home/runner/externals")
 	externals.ReadOnly = true
 	daemonMounts := []mount.Mount{vm("data", "/var/lib/docker"), socket, work, externals}
-	for _, m := range p.persistentMounts() {
-		// Only the runner image may seed a fresh tool cache. Mounting the
-		// daemon image first must not copy its unrelated files into that cache.
-		m.VolumeOptions = &mount.VolumeOptions{NoCopy: true}
-		daemonMounts = append(daemonMounts, m)
+	runnerMounts := []mount.Mount{socket, work}
+	var targets []string
+	if p.sharedVolume != "" {
+		shared := p.sharedVolumeMount()
+		runnerMounts = append(runnerMounts, shared)
+		targets = append(targets, shared.Target)
+		// The daemon starts first. Only the runner image may seed the shared volume.
+		shared.VolumeOptions = &mount.VolumeOptions{NoCopy: true}
+		daemonMounts = append(daemonMounts, shared)
 	}
-	limits := container.Resources{Memory: int64(p.dindConfig.DinDMemory) * 1024 * 1024, NanoCPUs: int64(p.dindConfig.DinDCPU) * 1_000_000_000}
-	if p.dindConfig.DinDPidsLimit > 0 {
-		limit := p.dindConfig.DinDPidsLimit
+	limits := container.Resources{Memory: int64(p.dockerConfig.DinDMemory) * 1024 * 1024, NanoCPUs: int64(p.dockerConfig.DinDCPU) * 1_000_000_000}
+	if p.dockerConfig.DinDPidsLimit > 0 {
+		limit := p.dockerConfig.DinDPidsLimit
 		limits.PidsLimit = &limit
 	}
 	daemonHost := &container.HostConfig{Privileged: true, Mounts: daemonMounts, Resources: limits}
@@ -104,7 +97,7 @@ func (p *DockerProvider) startDinDInstance(ctx context.Context, name, jit string
 	daemon, err := client.ContainerCreate(ctx, dockerclient.ContainerCreateOptions{
 		Name: prefix + "-daemon", Platform: p.platform,
 		Config: &container.Config{
-			Image:  p.dindConfig.EffectiveDinDImage(),
+			Image:  p.dockerConfig.EffectiveDinDImage(),
 			Cmd:    []string{"dockerd", "--host=unix:///var/run/docker.sock", "--group=123"},
 			Labels: dindLabels(instance, "daemon"),
 			Healthcheck: &container.HealthConfig{
@@ -122,11 +115,6 @@ func (p *DockerProvider) startDinDInstance(ctx context.Context, name, jit string
 	}
 	if err = waitDinDReady(ctx, client, daemon.ID); err != nil {
 		return "", err
-	}
-	runnerMounts := append([]mount.Mount{socket, work}, p.persistentMounts()...)
-	var targets []string
-	for _, m := range p.persistentMounts() {
-		targets = append(targets, m.Target)
 	}
 	env := append(p.buildContainerEnv(jit), "DOCKER_HOST=unix:///var/run/docker.sock")
 	labels := dindLabels(instance, "runner")

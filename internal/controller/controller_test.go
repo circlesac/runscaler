@@ -1283,7 +1283,7 @@ func TestScaleDownLogsRunnerRemoved(t *testing.T) {
 func TestExitedRunnerLogsRunnerRemoved(t *testing.T) {
 	b := &watcherProvider{waits: make(map[string]chan struct{})}
 	rec := &logRecorder{}
-	s := NewScaleSetController(1, 0, 1, b, &mockScaleset{}, slog.New(rec))
+	s := NewScaleSetController(1, 0, 1, b, &mockScaleset{}, slog.New(rec), WithCompletionGrace(time.Millisecond))
 	defer s.Shutdown(context.Background())
 	ctx := context.Background()
 
@@ -1300,6 +1300,46 @@ func TestExitedRunnerLogsRunnerRemoved(t *testing.T) {
 
 	e := waitForLog(t, rec, "Runner removed")
 	assertInfoAttrs(t, e, map[string]string{"name": name, "instanceID": instanceID, "reason": "exited", "jobId": "job-9"})
+	if got := s.RuntimeStatus().UnexpectedExits; got != 1 {
+		t.Fatalf("unexpected exits = %d, want 1 once the completion grace expires", got)
+	}
+}
+
+// An ephemeral runner exits as soon as its job finishes, often before GitHub
+// delivers JobCompleted. A completion inside the grace is a normal removal.
+func TestBusyExitFollowedByCompletionIsNotUnexpected(t *testing.T) {
+	b := &watcherProvider{waits: make(map[string]chan struct{})}
+	rec := &logRecorder{}
+	s := NewScaleSetController(1, 0, 1, b, &mockScaleset{}, slog.New(rec), WithCompletionGrace(5*time.Second))
+	defer s.Shutdown(context.Background())
+	ctx := context.Background()
+
+	if _, err := s.HandleDesiredRunnerCount(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return b.startedCount() == 1 }, "runner did not start")
+	instanceID := b.firstStarted()
+	name := strings.TrimPrefix(instanceID, "instance-")
+	if err := s.HandleJobStarted(ctx, &scaleset.JobStarted{RunnerName: name, JobMessageBase: scaleset.JobMessageBase{JobID: "job-7"}}); err != nil {
+		t.Fatal(err)
+	}
+	b.crashFirst()
+	time.Sleep(200 * time.Millisecond) // the exit is observed before the completion
+	if err := s.HandleJobCompleted(ctx, &scaleset.JobCompleted{RunnerName: name, JobMessageBase: scaleset.JobMessageBase{JobID: "job-7"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	e := waitForLog(t, rec, "Runner removed")
+	assertInfoAttrs(t, e, map[string]string{"name": name, "instanceID": instanceID, "reason": "job-completed", "jobId": "job-7"})
+	if got := rec.find("Runner exited before job completion; scheduling cleanup"); len(got) != 0 {
+		t.Fatalf("a completed job was logged as an unexpected exit: %v", got)
+	}
+	if got := rec.find("Job completed for unknown runner (already removed?)"); len(got) != 0 {
+		t.Fatalf("completion arrived for an already removed runner: %v", got)
+	}
+	if got := s.RuntimeStatus().UnexpectedExits; got != 0 {
+		t.Fatalf("unexpected exits = %d, want 0", got)
+	}
 }
 
 func TestShutdownLogsRunnerRemoved(t *testing.T) {

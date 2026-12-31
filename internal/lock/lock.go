@@ -1,5 +1,5 @@
-// Package lock provides the machine-wide process lock shared by runner run
-// and destructive maintenance commands.
+//go:build !windows
+
 package lock
 
 import (
@@ -15,7 +15,11 @@ import (
 
 const DefaultPath = "/tmp/runner.lock"
 
-var ErrAlreadyRunning = errors.New("another runner is already running")
+// refreshInterval is how often a held lock rewrites its file. /tmp is swept
+// for files nobody has touched in days (three on macOS, where tmp_cleaner
+// runs daily), and a lock that only its holder's flock keeps alive would be
+// deleted from under a long-running runner.
+var refreshInterval = time.Hour
 
 // sysOps are the system calls Acquire depends on, replaceable in tests.
 type sysOps struct {
@@ -45,43 +49,6 @@ func openLockFile(path string) (int, error) {
 	}
 	return -1, fmt.Errorf("%s was repeatedly created and removed while opening it", path)
 }
-
-// Info is diagnostic metadata stored in the lock file. The kernel flock is
-// the only source of truth; this content may be stale or malformed.
-type Info struct {
-	PID        int       `json:"pid"`
-	StartedAt  time.Time `json:"started_at"`
-	ConfigPath string    `json:"config_path,omitempty"`
-}
-
-// AlreadyRunningError includes best-effort information about the process that
-// currently holds the lock.
-type AlreadyRunningError struct {
-	Path string
-	Info *Info
-}
-
-func (e *AlreadyRunningError) Error() string {
-	if e.Info == nil {
-		return fmt.Sprintf("%s (%s)", ErrAlreadyRunning, e.Detail())
-	}
-	return fmt.Sprintf("%s on this host (%s)", ErrAlreadyRunning, e.Detail())
-}
-
-// Detail names the lock's holder: its PID, start time and config when the
-// lock file records them, else the held lock's path.
-func (e *AlreadyRunningError) Detail() string {
-	if e.Info == nil {
-		return fmt.Sprintf("lock %s is held", e.Path)
-	}
-	detail := fmt.Sprintf("PID %d, started %s", e.Info.PID, e.Info.StartedAt.Format(time.DateTime))
-	if e.Info.ConfigPath != "" {
-		detail += ", config " + e.Info.ConfigPath
-	}
-	return detail
-}
-
-func (e *AlreadyRunningError) Unwrap() error { return ErrAlreadyRunning }
 
 // Acquire obtains a non-blocking exclusive flock. The file is opened with
 // O_NOFOLLOW and verified as regular so a privileged service cannot be tricked
@@ -131,19 +98,48 @@ func Acquire(path string, info Info) (release func(), err error) {
 		return nil, fmt.Errorf("acquire runner lock %s: %w", path, err)
 	}
 
-	if err := writeInfo(f, info); err != nil {
+	content, err := writeInfo(f, info)
+	if err != nil {
 		_ = unix.Flock(fd, unix.LOCK_UN)
 		return nil, fmt.Errorf("write runner lock %s: %w", path, err)
 	}
 
 	closeOnError = false
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	interval := refreshInterval
+	go func() {
+		defer close(stopped)
+		keepFresh(f, content, interval, stop)
+	}()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			// Stop refreshing before unlocking: a later write would
+			// replace the next holder's details with this one's.
+			close(stop)
+			<-stopped
 			_ = unix.Flock(fd, unix.LOCK_UN)
 			_ = f.Close()
 		})
 	}, nil
+}
+
+// keepFresh rewrites the holder's details in place every interval until stop
+// closes, which renews the file's modification time. The bytes never change,
+// so a contender reading them during a write still sees them whole. A failed
+// write is retried at the next interval.
+func keepFresh(f *os.File, content []byte, interval time.Duration, stop <-chan struct{}) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			_, _ = f.WriteAt(content, 0)
+		}
+	}
 }
 
 func readInfo(f *os.File) *Info {
@@ -157,15 +153,18 @@ func readInfo(f *os.File) *Info {
 	return &info
 }
 
-func writeInfo(f *os.File, info Info) error {
+// writeInfo replaces the file's content with info and returns what it wrote.
+func writeInfo(f *os.File, info Info) ([]byte, error) {
+	content, err := json.Marshal(info)
+	if err != nil {
+		return nil, err
+	}
+	content = append(content, '\n')
 	if err := f.Truncate(0); err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := f.Seek(0, 0); err != nil {
-		return err
+	if _, err := f.WriteAt(content, 0); err != nil {
+		return nil, err
 	}
-	if err := json.NewEncoder(f).Encode(info); err != nil {
-		return err
-	}
-	return f.Sync()
+	return content, f.Sync()
 }

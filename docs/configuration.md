@@ -31,6 +31,8 @@ depending on organization policy.
 
 ## Config File (TOML)
 
+For the [Windows x64 preview](../images/actions-runner-windows/README.md), use the bundled configuration. It requires Hyper-V isolation, a local Windows image and no Docker daemon access for jobs. The Docker socket, cleanup and logging defaults below describe Linux and macOS.
+
 **Docker provider (default):**
 
 ```toml
@@ -96,6 +98,15 @@ daemon-mode = "dind"
 # platform = "linux/amd64"     # applies to both runner and daemon images
 ```
 
+**Private registry images.** Run `docker login <registry>` as the account running
+Runscaler. At startup and whenever a local runner or DinD image is missing,
+Runscaler looks up credentials for that image's registry in
+`$DOCKER_CONFIG/config.json` or, by default, `$HOME/.docker/config.json`.
+A registry with no saved credentials is pulled anonymously. For a system service,
+configure the service account's Docker login. If using a credential helper, make
+the helper available on the service's `PATH` and its credential store accessible
+to that account.
+
 `docker.socket` always selects the outer daemon used for provisioning. In DinD
 mode its socket is never mounted into either job container. The default daemon
 image is `docker:29-dind`; the runner and daemon images are prepared on each
@@ -115,11 +126,10 @@ resources discoverable by startup reconciliation and `runner doctor --fix`.
 The runner uses a private Unix socket and shares the daemon's network namespace,
 so published inner service ports are reachable through runner localhost. The
 workspace and runner externals are mounted at the same paths in both containers.
-Explicit `shared-volume` and cache-volume mounts are mirrored at matching paths
-and retain their existing persistence and retention policies. These files remain
-shared across jobs. Other nested bind-mount source paths refer to the daemon
-container's filesystem. In DinD mode, shared/cache paths must not overlap one
-another or equal, contain, or sit below `/var/run`, `/run`, `/var/lib/docker`,
+An explicit `shared-volume` persists across jobs and is mounted at the same path
+in both containers. Other nested bind-mount source paths refer to the daemon
+container's filesystem. In DinD mode the shared path must not equal, contain,
+or sit below `/var/run`, `/run`, `/var/lib/docker`,
 `/home/runner/_work`, or `/home/runner/externals`.
 
 `workspace-root` is only for host-socket mode and cannot be combined with `dind` or `none`. DinD already shares a private per-job workspace without a host socket proxy. Its `network` may select a named network, but cannot use `host` or `container:<id>`.
@@ -136,6 +146,9 @@ cache clients. Runner cleanup removes workspace-bound child containers and the
 volume after the job completes or is cancelled. After a manager crash, startup
 reclaims unused workspace volumes and socket directories while retaining any
 volume still mounted by a Docker container. This option requires `dind = true`.
+The proxy only translates those bind paths: it passes every other Docker API
+request to the host daemon unchanged, so jobs keep the root-equivalent access
+described in [Security & Isolation](security.md).
 
 When runners build images with `docker buildx` (e.g. via
 `docker/setup-buildx-action`), each run can leave behind a BuildKit builder
@@ -176,7 +189,6 @@ log-level = "info"
 cpu = 4                  # CPU cores per VM (0 = use image default)
 memory = 8192            # Memory in MB per VM (0 = use image default)
 runner-dir = "/Users/admin/actions-runner"  # default
-pool-size = 2            # pre-warm 2 VMs for instant job pickup (~2s vs ~30s cold boot)
 # home = "/Volumes/Data/tart"          # TART_HOME for the tart CLI ("" = ~/.tart)
 # cache-budget = 80                    # cap OCI/IPSW cache to N GB via `tart prune` (0 = disabled)
 # cache-cleanup-interval = "24h"       # how often the prune sweep runs
@@ -191,11 +203,15 @@ pool-size = 2            # pre-warm 2 VMs for instant job pickup (~2s vs ~30s co
 
 runscaler detects each Tart image's guest OS at startup; no guest setting is
 needed. macOS guests share Apple's two-VM host limit: larger `max-runners`
-values are capped at 2. A `min-runners` or `pool-size` above 2, alone or summed
-across macOS scale sets, stops startup. Linux guests do not consume macOS
-permits. Each Linux scale set can run up to `max-runners` active VMs plus
-`pool-size` warm VMs; omitted `max-runners` defaults to 10. Set these values
-for the host's available CPU and memory.
+values are capped at 2. A `min-runners` above 2, alone or summed across macOS
+scale sets, stops startup. Linux guests do not consume macOS permits. Each
+Linux scale set can run up to `max-runners` VMs; omitted `max-runners` defaults
+to 10. Set these values for the host's available CPU and memory.
+
+A VM takes about half a minute to boot. To have a runner ready before its job
+arrives, set `min-runners`: a fixed count, or `auto` for one spare while there
+is demand. The `[tart] pool-size` setting and its `--tart-pool-size` flag have
+been removed, and a config that still sets `pool-size` does not load.
 
 <a id="linux-guests"></a>
 
@@ -355,6 +371,26 @@ gh api repos/<owner>/<repo>/actions/runners/deprecations/<version>   # runtime_d
 The org-level endpoint (`orgs/<org>/actions/runners/deprecations/<version>`)
 needs the `admin:org` scope.
 
+## Runner environment variables
+
+`env` adds `NAME=value` variables to runner containers, for example proxy
+settings or an endpoint that a custom runner image reads:
+
+```toml
+[docker]
+env = ["HTTPS_PROXY=http://proxy.internal:3128", "NO_PROXY=localhost"]
+```
+
+A list in `[scaleset.docker]` replaces the one in `[docker]`. Runner rejects
+the variables it sets itself: `ACTIONS_RUNNER_INPUT_JITCONFIG`, `DOCKER_HOST`
+and `SHARED_DIR`, and `CUSTOM_ACTIONS_RESULTS_URL` while a local Actions cache
+is configured. Every job, and anyone with access to the Docker daemon, can read
+these values, so do not put secrets in them.
+
+These variables reach only the runner container. With `daemon-mode = "dind"`,
+proxy settings here do not configure the private Docker daemon, so they do not
+apply to its image pulls.
+
 ## Leaked runner registration sweep (opt-in)
 
 When a provider fails after a successful JIT response, runscaler retains the
@@ -402,15 +438,13 @@ is logged and left for the next sweep.
 
 For the built-in Go receiver, set `[scaleset.docker] native-actions-cache = true`.
 The manager uses `[actions-cache].advertise-url` for that scale set. The default
-is false, and an inherited true value can be overridden with false. The existing
-`actions-cache-url` remains available for an explicit endpoint, including an
-external receiver. An inherited or explicit URL alongside `native-actions-cache = true` must
-equal the global advertised URL. Opt in per scale set with the unified
-`actions-runner` image after accepting its architecture-specific cache behavior.
-Pin an immutable digest during canary validation.
-When an old explicit URL points to the built-in receiver, Runscaler emits an
-advisory sunset warning. Remove that duplicate URL after enabling the new
-switch; external receiver URLs are not deprecated.
+is false. Set it to false on a scale set to override an inherited true value.
+For native mode, omit `actions-cache-url`. If `[docker]` supplies an external URL,
+set `actions-cache-url = ""` in `[scaleset.docker]` to clear it for this set. A URL
+matching the enabled native receiver's advertised URL fails validation even
+with `native-actions-cache = true`. To use an external receiver, set its
+distinct `actions-cache-url` with native mode disabled for that set.
+Use the unified `actions-runner` image and pin an immutable digest during canary validation.
 A stock runner or the bare fork base image is insufficient: the final variant
 must provide Runscaler's verified capability checker before accepting work.
 
@@ -431,21 +465,16 @@ runner-image = "ghcr.io/ysya/actions-runner:latest"
 [scaleset.docker]
 platform = "linux/amd64"
 native-actions-cache = true
-# cache-volumes = [] # only if overriding inherited mounts
-# cache = []         # only if overriding inherited mounts
 ```
 
-Keep the service/data outside runner-owned resources and generic wipeable cache
-mounts. Read [service setup, supported clients and recovery](local-actions-cache.md).
-For rollback, drain and disable affected opt-in sets before reverting settings;
-simply disabling the native cache opt-in and resuming unchanged actions enables GitHub
-caching again. An empty override is configuration behavior, not a local-only
-rollback procedure.
+Keep the receiver's data outside job mounts. For rollback, drain affected
+scale sets before restoring the prior endpoint and config. Disabling native
+caching and resuming unchanged cache actions can send payloads to GitHub.
+See [service setup, supported clients and recovery](local-actions-cache.md).
 
-`cache-volumes` and `[[docker.cache]]` are deprecated for new Docker
-deployments. They continue to mount and enforce their existing budgets until
-removed from the config. See the [migration steps](caching.md#migration-to-actions-cache)
-before switching workflows or deleting old Docker volumes.
+When upgrading from v0.24.0 or earlier, remove `cache-volumes` and `cache`
+from global and per-scale-set Docker settings, including empty overrides.
+See [migration to Actions cache](caching.md#migration-to-actions-cache).
 
 ### Native Go receiver (opt-in)
 
@@ -479,8 +508,7 @@ global receiver to be enabled; the scale set gets its advertised URL automatical
 Other scale sets retain their configured endpoint. The text and JSON forms of
 `runner status` report native readiness, completed entries and bytes when enabled;
 the text view also compares usage with the shared retention target. `runner cache`
-provides more detailed storage information. Empty `cache-volumes = []` and
-`cache = []` overrides are only needed when inherited mounts must be disabled.
+provides more detailed storage information.
 
 ## GitHub App Authentication
 
@@ -568,7 +596,7 @@ runner run --url https://github.com/org --name my-runners
 token = "env:GITHUB_TOKEN"  # reads from $GITHUB_TOKEN at startup
 ```
 
-Priority: `--token` flag > `RUNNER_TOKEN` env var > config file value (including `env:` resolution).
+Priority: `--token` flag > config file value (including `env:` resolution) > `RUNNER_TOKEN` env var. `RUNNER_TOKEN` is only a fallback: it is ignored whenever a token is configured.
 
 **Multiple scale sets (mixed Docker + Tart):**
 
@@ -600,7 +628,7 @@ max-runners = 2
 runner-image = "ghcr.io/cirruslabs/macos-golden-gate-xcode:latest"
 labels = ["self-hosted", "macOS"]
 [scaleset.tart]
-pool-size = 2
+cpu = 4
 ```
 
 ## CLI Flags
@@ -618,10 +646,12 @@ pool-size = 2
 | `--provider`        | `provider`           | `docker`                                | Instance provider (`docker` or `tart`)             |
 | `--max-runners`     | `max-runners`        | `10`                                    | Maximum concurrent runners                        |
 | `--concurrent`      | `concurrent`         | `0` (sum of `max-runners`)              | Host-wide maximum across all scale sets           |
-| `--min-runners`     | `min-runners`        | `0`                                     | Minimum runners to keep warm                      |
+| `--min-runners`     | `min-runners`        | `0`                                     | Fixed idle count or `auto` for one temporary spare |
 | `--labels`          | `labels`             | `<name>`                                | Runner labels (comma-separated)                   |
 | `--runner-group`    | `runner-group`       | `default`                               | Runner group name                                 |
 | `--runner-image`    | `runner-image`       | `ghcr.io/actions/actions-runner:latest` | Runner image (Docker image or Tart VM image)      |
+| `--docker-platform` | `[docker] platform` | unset | Container platform. Use `windows/amd64` for Windows |
+| `--docker-isolation` | `[docker] isolation` | unset | The Windows preview requires `hyperv` |
 | `--docker-socket`   | `[docker] socket`    | `/var/run/docker.sock`                  | Docker socket path (Docker provider)               |
 | `--dind`            | `[docker] dind`      | `true`                                  | Mount Docker socket into runners (Docker provider) |
 | `--docker-daemon-mode` | `[docker] daemon-mode` | `""` (legacy fallback) | `host`, `dind`, or `none`; nonempty mode overrides `--dind` |
@@ -635,12 +665,11 @@ pool-size = 2
 | `--tart-cpu`        | `[tart] cpu`         | `0` (image default)                     | CPU cores per VM (Tart provider)                   |
 | `--tart-memory`     | `[tart] memory`      | `0` (image default)                     | Memory in MB per VM (Tart provider)                |
 | `--tart-runner-dir` | `[tart] runner-dir`  | `/Users/admin/actions-runner` (macOS), `/home/admin/actions-runner` (Linux) | Runner install directory inside Tart VM           |
-| `--tart-pool-size`  | `[tart] pool-size`   | `0`                                     | Number of pre-warmed VMs for instant job pickup   |
 | `--tart-net-bridged` | `[tart] net-bridged` | `""` (Tart's NAT)                      | Host interface to bridge each VM to               |
 | `--tart-net-softnet` | `[tart] net-softnet` | `false` (Tart's NAT) | Boot each VM with `tart run --net-softnet` (cannot be combined with net-bridged) |
 | `--tart-net-softnet-block` | `[tart] net-softnet-block` | `""` | Softnet rules passed verbatim to `tart run --net-softnet-block=` (requires net-softnet). Softnet admits guest traffic to the host gateway unless a rule such as `out @host` blocks it |
 | `--tart-net-softnet-allow` | `[tart] net-softnet-allow` | `""` | Softnet rules passed verbatim to `tart run --net-softnet-allow=` (requires net-softnet), e.g. the host's DNS: `out proto udp @host port 53,out proto tcp @host port 53` |
-| `--tart-clone-min-free-gb` | `[tart] clone-min-free-gb` | `0` (no floor) | Refuse every `tart clone` (runner VMs, startup guest inspection, the cache prune's mark-used clone) while the filesystem of TART_HOME (`[tart].home`, else `$TART_HOME`, else `~/.tart`) has fewer GiB free; an unreadable free space also refuses, and a refused mark-used clone is logged while cache pruning continues |
+| `--tart-clone-min-free-gb` | `[tart] clone-min-free-gb` | `0` (no floor) | Refuse every `tart clone` (runner VMs, the clone startup guest inspection falls back to, the cache prune's mark-used clone) while the filesystem of TART_HOME (`[tart].home`, else `$TART_HOME`, else `~/.tart`) has fewer GiB free; an unreadable free space also refuses, and a refused mark-used clone is logged while cache pruning continues |
 | `--registration-sweep-mode`      | `registration-sweep-mode`         | `off`                                   | Leaked JIT registration sweep: `off`, `log` (report only) or `remove`; organization scale sets only (see [Leaked runner registration sweep](#leaked-runner-registration-sweep-opt-in)) |
 | `--registration-sweep-interval`  | `registration-sweep-interval`     | `10m`                                   | Period between leaked-registration sweeps (at least `1m`) |
 | `--log-level`       | `log-level`          | `info`                                  | Log level (debug/info/warn/error)                 |
@@ -649,16 +678,23 @@ pool-size = 2
 | `--health-address`  | `health-address`      | `127.0.0.1`                             | Health check listen address                       |
 | `--health-port`     | `health-port`        | `8080`                                  | Health check HTTP port (0 to disable)             |
 
-Process-wide `drain-timeout` and advanced tuning keys (cleanup, cache volumes,
+Process-wide `drain-timeout` and advanced tuning keys (cleanup, Actions cache,
 isolation) are config-file only by design — see `config.example.toml` for the
 full list.
 
 Like GitLab Runner, `concurrent` limits runners across the manager, while
 `max-runners` is each scale set's local limit. The controller reserves global
-capacity before JIT/provider startup. Warm Tart VMs do not hold those leases
-and come on top of `concurrent`. Every scale set's `min-runners` floor is
+capacity before JIT/provider startup. Every scale set's `min-runners` floor is
 reserved before FIFO surplus capacity is handed out. With `concurrent = 0`,
 the limit is the sum of effective `max-runners` values after macOS caps.
+
+With `min-runners = "auto"` (or `--min-runners auto`), a scale set starts
+cold. While GitHub reports assigned jobs, it targets one extra runner for
+the next job. Once demand drops to zero, the target is one for five minutes,
+then zero. A new job starts a new activity period. Each runner still handles
+one job. The spare counts toward both capacity limits and can occupy a slot
+another scale set needs. Auto reserves zero slots in advance. An integer
+keeps the fixed idle count, with zero as the default.
 
 Use the `provider` TOML key and `--provider` flag to select Docker or Tart.
 
@@ -668,6 +704,6 @@ Use the `provider` TOML key and `--provider` flag to select Docker or Tart.
 
 ## Tart clone free-space floor
 
-Set `[tart] clone-min-free-gb` to refuse clones below the specified available GiB on the Tart home filesystem; 0 disables the floor. Runtime cold starts check before requesting JIT and every actual clone rechecks. Ready warm VMs can still be used without cloning. Normal startup reconciles owned orphan VMs before guest inspection; dry run never performs that cleanup. If inspection still cannot clone, startup fails closed. Runtime refusals use existing retry backoff.
+Set `[tart] clone-min-free-gb` to refuse clones below the specified available GiB on the Tart home filesystem; 0 disables the floor. Each runner start checks before requesting JIT and every actual clone rechecks. Guest inspection reads the config Tart already stores for the image, and clones the image only when that file cannot answer, for example before the image has been pulled. Normal startup reconciles owned orphan VMs before guest inspection; dry run never performs that cleanup. If inspection needs a clone and still cannot make one, startup fails closed. Runtime refusals use existing retry backoff.
 
 The floor never prevents cache reclamation. If it refuses an optional mark-used clone, cleanup logs that protection failed and continues pruning caches, which may require re-pulling a runner image later. Local base VMs and active runner VMs remain outside cache pruning.

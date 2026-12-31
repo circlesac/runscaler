@@ -15,8 +15,8 @@ import (
 
 // findOrphanTartVMs lists the local VMs runner created, by the ownership
 // rules in provider.OwnsTartVM: OCI entries and local base images are never
-// claimed, only the exact ephemeral-runner, warm-pool and prune-marker
-// naming schemes.
+// claimed, only the exact ephemeral-runner and prune-marker naming schemes
+// and the warm-pool scheme of older releases.
 //
 // SAFETY: every VM this returns is assumed to belong to a previous run of
 // this process. That holds only because internal/lock guarantees a single
@@ -66,7 +66,7 @@ func removeOrphanTartVMs(ctx context.Context, runner provider.CommandRunner, orp
 // resources could belong to another live runner process.
 //
 // Reconciliation reclaims anonymous, explicitly runner-owned temporary, and
-// private workspace volumes. Shared/cache volumes outlive the process and may
+// private workspace volumes. Shared volumes outlive the process and may
 // hold data needed by a later job in an in-flight workflow run.
 func reconcileOrphans(ctx context.Context, dockerClients map[string]*dockerclient.Client, tartHomes []string, logger *slog.Logger, workspaceRoots ...string) {
 	workspacesSafeToRemove := len(dockerClients) > 0

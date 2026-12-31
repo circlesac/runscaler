@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/pkg/authconfig"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/volume"
@@ -35,6 +38,7 @@ type dinDFake struct {
 	initExit int64
 	images   map[string]bool
 	pulls    []string
+	pullAuth map[string]string
 }
 
 func (m *dinDFake) ImageInspect(ctx context.Context, image string, options ...dockerclient.ImageInspectOption) (dockerclient.ImageInspectResult, error) {
@@ -56,11 +60,13 @@ func (m *dinDFake) ImagePull(ctx context.Context, image string, options dockercl
 		return m.mockDocker.ImagePull(ctx, image, options)
 	}
 	m.pulls = append(m.pulls, image)
+	m.pullAuth[image] = options.RegistryAuth
 	m.images[image] = true
 	return mockImagePullResponse{Reader: strings.NewReader("{}")}, ctx.Err()
 }
 
 func TestDinDRepairsPrunedDaemonImageAcrossScaleSets(t *testing.T) {
+	isolatedDockerConfig(t)
 	m := newDinDFake()
 	m.images = map[string]bool{"runner:test": true}
 	p1, p2 := newDinDTestProvider(m), newDinDTestProvider(m)
@@ -110,8 +116,29 @@ func TestDinDPreservesNativeActionsCacheGuard(t *testing.T) {
 	}
 }
 
+func TestDinDPassesConfiguredEnvOnlyToRunner(t *testing.T) {
+	m := newDinDFake()
+	p := NewDockerProvider(config.ScaleSetConfig{RunnerImage: "runner:test", Docker: config.DockerConfig{DaemonMode: "dind", Env: []string{"HTTPS_PROXY=http://proxy:3128"}}}, m, slog.New(slog.DiscardHandler))
+	id, err := p.StartInstance(context.Background(), "configured-env", "jit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.objects) < 2 {
+		t.Fatalf("created %d containers, want the runner and its daemon", len(m.objects))
+	}
+	for containerID, o := range m.objects {
+		got := slices.Contains(o.Config.Env, "HTTPS_PROXY=http://proxy:3128")
+		if want := containerID == id; got != want {
+			t.Errorf("container %s has configured env = %t, want %t", o.Name, got, want)
+		}
+	}
+	if err := p.RemoveInstance(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newDinDFake() *dinDFake {
-	return &dinDFake{mockDocker: &mockDocker{imagePresent: true}, objects: map[string]dockerclient.ContainerCreateOptions{}, stores: map[string]volume.Volume{}, stopped: map[string]bool{}, exits: map[string]chan struct{}{}}
+	return &dinDFake{pullAuth: map[string]string{}, mockDocker: &mockDocker{imagePresent: true}, objects: map[string]dockerclient.ContainerCreateOptions{}, stores: map[string]volume.Volume{}, stopped: map[string]bool{}, exits: map[string]chan struct{}{}}
 }
 
 func (m *dinDFake) ContainerCreate(ctx context.Context, o dockerclient.ContainerCreateOptions) (dockerclient.ContainerCreateResult, error) {
@@ -281,7 +308,7 @@ func (m *dinDFake) ContainerWait(ctx context.Context, id string, _ dockerclient.
 }
 
 func newDinDTestProvider(m *dinDFake) *DockerProvider {
-	return NewDockerProvider(config.ScaleSetConfig{RunnerImage: "runner:test", Docker: config.DockerConfig{DaemonMode: "dind", SharedVolume: "/shared", SharedVolumeName: "persistent-shared", CacheVolumes: []string{"persistent-cache:/home/runner/.cache"}}}, m, slog.New(slog.DiscardHandler))
+	return NewDockerProvider(config.ScaleSetConfig{RunnerImage: "runner:test", Docker: config.DockerConfig{DaemonMode: "dind", SharedVolume: "/shared", SharedVolumeName: "persistent-shared"}}, m, slog.New(slog.DiscardHandler))
 }
 
 func TestDinDInstancesHavePrivateDaemonsAndStorage(t *testing.T) {
@@ -567,22 +594,21 @@ func TestDinDConcurrentStartsDoNotShareState(t *testing.T) {
 	}
 }
 
-func TestDinDSidecarDoesNotSeedPersistentCachesFromDaemonImage(t *testing.T) {
+func TestDinDSharedVolumeMirroredWithoutCopyingDaemonFiles(t *testing.T) {
 	m := newDinDFake()
 	p := newDinDTestProvider(m)
-	if _, err := p.StartInstance(context.Background(), "cache-copy", ""); err != nil {
+	if _, err := p.StartInstance(context.Background(), "shared-volume", ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, o := range m.objects {
-		if o.Config.Labels[dindRoleLabel] != "daemon" {
-			continue
+		role := o.Config.Labels[dindRoleLabel]
+		v := findMountByTarget(o.HostConfig.Mounts, "/shared")
+		if v == nil || v.Type != mount.TypeVolume || v.Source != "persistent-shared" {
+			t.Fatalf("%s shared mount = %+v", role, v)
 		}
-		for _, v := range o.HostConfig.Mounts {
-			if v.Source == "persistent-shared" || v.Source == "persistent-cache" {
-				if v.VolumeOptions == nil || !v.VolumeOptions.NoCopy {
-					t.Fatalf("daemon image may populate runner cache %s", v.Source)
-				}
-			}
+		noCopy := v.VolumeOptions != nil && v.VolumeOptions.NoCopy
+		if noCopy != (role == "daemon") {
+			t.Fatalf("%s shared mount NoCopy = %t", role, noCopy)
 		}
 	}
 }
@@ -660,5 +686,29 @@ func TestDockerWaitCancellationConsumesDecodedResult(t *testing.T) {
 				t.Fatal("decoded SDK wait result was abandoned on cancellation")
 			}
 		})
+	}
+}
+
+func TestDinDRepullUsesCurrentRegistryLogin(t *testing.T) {
+	dir := isolatedDockerConfig(t)
+	m := newDinDFake()
+	p := newDinDTestProvider(m)
+	p.runnerImage = "ghcr.io/example/runner:latest"
+	for _, token := range []string{"first", "rotated"} {
+		config := `{"auths":{"ghcr.io":{"identitytoken":"` + token + `"}}}`
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		m.images = map[string]bool{}
+		if _, err := p.StartInstance(t.Context(), token, "jit"); err != nil {
+			t.Fatal(err)
+		}
+		auth, err := authconfig.Decode(m.pullAuth[p.runnerImage])
+		if err != nil || auth.IdentityToken != token || auth.ServerAddress != "ghcr.io" {
+			t.Fatal("runner pull did not receive the current identity token")
+		}
+		if header, pulled := m.pullAuth["docker:29-dind"]; !pulled || header != "" {
+			t.Fatal("expected an anonymous pull for the pruned DinD image")
+		}
 	}
 }

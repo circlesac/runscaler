@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/ysya/runscaler)](https://github.com/ysya/runscaler/releases)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/ysya/runscaler)](https://go.dev)
-[![License](https://img.shields.io/badge/license-Runscaler%20Community-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-SUL%201.0-blue)](LICENSE)
 [![Go Report Card](https://goreportcard.com/badge/github.com/ysya/runscaler)](https://goreportcard.com/report/github.com/ysya/runscaler)
 
 [Website](https://runscaler.ysya.dev/) · [Config builder](https://runscaler.ysya.dev/configure/) | [English](README.md) | [繁體中文](README.zh-TW.md)
@@ -21,6 +21,7 @@ configuration and data you need to keep.
 ## When to choose Runscaler
 
 - You own a Docker host and want disposable runners that scale with GitHub Actions jobs, without operating Kubernetes.
+- To test Windows jobs on an x64 Windows host, try the [Hyper-V container preview](images/actions-runner-windows/README.md).
 - You own an Apple Silicon Mac and want fresh macOS or arm64 Linux VMs through Tart.
 - You want one Go binary to manage scale sets on each host, with TOML configuration and CLI diagnostics.
 
@@ -80,9 +81,8 @@ See [Host-local Actions cache](docs/local-actions-cache.md) for both modes.
 - **Per-job Docker-in-Docker** — optional private disposable daemons, with host socket sharing retained as the default
 - **macOS and Linux VMs via Tart** — native Apple Virtualization.framework with APFS Copy-on-Write cloning
 - **Tart networking** — shared NAT by default, with optional host-interface bridging
-- **VM warm pool** — pre-boot Tart VMs for instant job pickup (~2s vs ~30s cold boot)
 - **Native Actions cache (Docker opt-in)** — built-in cache-v2 receiver with host-local retention and status visibility
-- **Shared work volume** — optional named Docker volume for explicit cross-job file handoff; legacy cache-volume mounts remain during sunset
+- **Shared work volume** — optional named Docker volume for explicit cross-job file handoff
 - **Multi-org support** — manage multiple scale sets from a single process, mixing Docker and Tart providers
 - **Self-healing capacity** — replace containers/VMs that exit before GitHub reports job completion
 - **Safe restarts** — SIGTERM/SIGQUIT stop new work and wait for in-flight jobs; startup reclaims containers/VMs left by hard kills
@@ -190,28 +190,38 @@ Details for each command are in [docs/commands.md](docs/commands.md).
 
 ## Upgrade requirements
 
-`runner init` is removed. Existing config files and installed services keep
-working; create new config files with the [config builder](https://runscaler.ysya.dev/configure/)
-and add credentials on the host.
+**The Tart warm pool is removed after v0.25.0.** Remove `[tart] pool-size`, its
+per-scale-set form and the `--tart-pool-size` flag before restarting the
+service. A config that still sets `pool-size`, even to `0`, does not load. To
+have a runner ready before its job arrives, set `min-runners` to a fixed count,
+or to `"auto"` for one spare while there is demand. Every Tart runner now starts
+from a fresh clone, and a Linux scale set runs at most `max-runners` VMs. See the
+[configuration guide](docs/configuration.md). The last release that accepts
+`pool-size` is [v0.25.0](https://github.com/ysya/runscaler/releases/tag/v0.25.0).
 
-**Actions cache setting sunset (no removal in this release):** Docker scale sets
-using the built-in Go receiver should set `native-actions-cache = true` and
-remove `actions-cache-url` when it equals `[actions-cache].advertise-url`.
-The manager derives that URL automatically. The old native URL setting still
-works for now, but `runner validate`, startup logs and `runner update --check`
-warn about it before a future breaking removal. Explicit URLs for external
-receivers remain supported. Keep `advertise-url`: it is the address that runner
-and BuildKit containers must be able to reach. Migrate while jobs are drained,
-validate the config, then restart the selected service. This setting change does
-not move or delete cached data. Older binaries cannot report a sunset introduced
-after they were built; read the target release notes before updating.
-Legacy `docker.cache-volumes` and `[[docker.cache]]` mounts are also in their
-sunset period. They remain active with their existing budgets; migrate workflows
-to Actions cache and verify warm hits before removing those mounts or data.
-Track the earliest removal reviews and their acceptance gates in
-[issue #41](https://github.com/ysya/runscaler/issues/41): v0.22.0 for the native
-URL alias, v0.24.0 for legacy cache volumes. Neither version removes a setting
-automatically; defer the change if the migration gates are unmet.
+**Breaking cache changes after v0.24.0.** Update affected configurations before
+restarting the service.
+
+- Remove `docker.cache-volumes`, `[[docker.cache]]` and their per-scale-set forms
+  from the TOML, including empty `cache-volumes = []` and `cache = []` overrides.
+  These keys now fail validation. Move tool caches into workflow cache steps and
+  verify a cold save and a warm restore on separate runners. Keep the old Docker
+  volumes for rollback. See [migration to Actions cache](docs/caching.md#migration-to-actions-cache).
+- For the built-in receiver, keep `[actions-cache].advertise-url`, set
+  `native-actions-cache = true` for the Docker scale set, and remove the matching
+  `actions-cache-url`. The duplicate URL fails validation even with the switch
+  enabled. For an external receiver, use its distinct `actions-cache-url` with
+  native caching disabled for that set. `shared-volume` still supports file
+  handoff between jobs.
+
+Back up the previous binary and config. Validate the edited file with
+`/path/to/new/runner validate --config /absolute/path/config.toml` before
+draining and restarting the service. To roll back, drain the affected jobs and
+restore the previous binary, config and workflow revision together. The last
+release that accepts the retired keys is [v0.24.0](https://github.com/ysya/runscaler/releases/tag/v0.24.0).
+
+`runner init` is removed. Create new config files with the
+[config builder](https://runscaler.ysya.dev/configure/) and add credentials on the host.
 
 The historical rename transition is retired. Releases contain only `runner-*`
 archives. The `migrate` command, implicit root `runner --config` startup,
@@ -226,6 +236,7 @@ Use the current setting names before upgrading:
 | `backend` | `provider` |
 | `docker.shared-volume-ttl` | `docker.shared-volume-max-age` |
 | `tart.cache-space-budget` | `tart.cache-budget` |
+| `tart.pool-size`, `--tart-pool-size` | `min-runners` |
 | `RUNSCALER_TOKEN` fallback | `RUNNER_TOKEN` |
 
 Removed TOML keys cause an explicit error; they are never silently translated
@@ -245,14 +256,14 @@ config paths; `service install --config-path` takes precedence over
 
 ## License
 
-Runscaler uses the [Runscaler Community License 1.0](LICENSE), based on n8n's
-Sustainable Use License 1.0. Personal use, non-commercial use, and internal
-business use are free, including CI/CD for your own products.
+Runscaler uses the [Sustainable Use License 1.0 (SUL)](LICENSE). Personal use,
+non-commercial use, and internal business use are free, including CI/CD for
+your own products. Keep the original copyright and license notices.
 
-Selling Runscaler or using it to deliver a paid product or service to customers
-requires prior written permission from the maintainer. This covers paid hosting
-or CI/CD that runs Runscaler in the backend, even when customers never access it
-directly or pay for it separately.
+The SUL allows redistribution free of charge for non-commercial purposes.
+Selling Runscaler or offering it as a paid managed service requires a separate
+license. See the [licensing FAQ](https://runscaler.ysya.dev/guide/#license) for
+internal CI/CD, paid managed services, and provider integrations.
 
 Previously published MIT versions, including v0.23.0, remain under the
 [MIT License](https://github.com/ysya/runscaler/blob/v0.23.0/LICENSE).
